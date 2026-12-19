@@ -1,0 +1,59 @@
+# v* etiketi push'lanınca Windows kurulum dosyasını derler ve GitHub Release oluşturur.
+#   git tag v1.0.0 && git push origin v1.0.0
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:   # Actions sekmesinden elle derleme (Release oluşturmaz, çıktıyı artifact olarak verir)
+
+permissions:
+  contents: write
+
+jobs:
+  setup-exe:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"   # gömülü Windows Python'u ile aynı olmalı (.pyc uyumu)
+
+      - name: Sürüm etiketle eşleşiyor mu?
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          V=$(python -c "import sys; sys.path.insert(0, '.'); from satsuma.version import __version__; print(__version__)")
+          if [ "v$V" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::satsuma/version.py ($V) ile etiket ($GITHUB_REF_NAME) aynı değil"
+            exit 1
+          fi
+
+      - name: Araçlar
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q nsis fonts-dejavu-core
+          pip install pillow
+
+      - name: Setup.exe derle
+        run: python installer/build_setup.py
+
+      - name: Sürüm notları
+        run: python installer/release_notes.py > release_notes.md
+
+      - name: GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Satsuma ${{ github.ref_name }}
+          body_path: release_notes.md
+          files: |
+            dist/Satsuma-*-Windows-x64-Setup.exe
+            dist/Satsuma-*-Windows-x64-Setup.exe.sha256
+
+      - name: Derleme çıktısı (elle çalıştırıldığında)
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Satsuma-Setup
+          path: dist/

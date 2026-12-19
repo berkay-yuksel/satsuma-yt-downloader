@@ -1,6 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# Derleme çıktıları (Setup.exe Releases'a yüklenir, depoya girmez)
 build/
 dist/
-__pycache__/
-*.pyc
-.venv/
 *.spec
+
+# Sistem
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/

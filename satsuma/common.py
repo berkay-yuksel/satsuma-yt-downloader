@@ -11,8 +11,8 @@ from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from .i18n import t
 from .version import __version__
+from .i18n import t as _t
 
 # --------------------------------------------------------------------------- yollar
 CONFIG_DIR = Path.home() / ".satsuma"
@@ -48,9 +48,9 @@ TIER_NAMES = {4320: "8K", 2160: "4K", 1440: "2K", 1080: "Full HD", 720: "HD"}
 # --------------------------------------------------------------------------- biçimlendirme
 def quality_label(q: str, fps: int | None = None, short: bool = False) -> str:
     if q == "best":
-        return t("q_best")
+        return _t("En yüksek")
     if q == "audio":
-        return t("q_audio")
+        return _t("Ses")
     if str(q).isdigit():
         n = int(q)
         base = f"{n}p" + (str(fps) if fps and fps > 30 else "")
@@ -91,24 +91,24 @@ def clean_error(msg) -> str:
     msg = re.sub(r"^Unable to download webpage:\s*", "", msg)
     low = msg.lower()
     table = [
-        ("not a bot", "err_bot"),
-        ("confirm your age", "err_age"),
-        ("private video", "err_private"),
-        ("members-only", "err_members"),
-        ("video unavailable", "err_unavailable"),
-        ("http error 403", "err_403"),
-        ("http error 429", "err_429"),
-        ("unsupported url", "err_unsupported"),
-        ("is not a valid url", "err_invalid_url"),
-        ("ffmpeg", "err_ffmpeg"),
-        ("no space left", "err_disk"),
-        ("getaddrinfo failed", "err_offline"),
-        ("name or service not known", "err_offline"),
+        ("not a bot", _t("YouTube bot doğrulaması istiyor. Ayarlar › Gelişmiş'ten tarayıcı çerezlerini seçin.")),
+        ("confirm your age", _t("Yaş kısıtlamalı video. Ayarlar › Gelişmiş'ten tarayıcı çerezlerini seçin.")),
+        ("private video", _t("Bu video özel (gizli).")),
+        ("members-only", _t("Bu video yalnızca kanal üyelerine açık.")),
+        ("video unavailable", _t("Video kullanılamıyor (kaldırılmış ya da bölge kısıtlı).")),
+        ("http error 403", _t("Erişim reddedildi (403). Ayarlar › Gelişmiş'ten yt-dlp'yi güncelleyin.")),
+        ("http error 429", _t("Çok fazla istek (429). Bir süre bekleyip tekrar deneyin.")),
+        ("unsupported url", _t("Desteklenmeyen bağlantı.")),
+        ("is not a valid url", _t("Geçersiz bağlantı.")),
+        ("ffmpeg", _t("FFmpeg gerekli ama bulunamadı ya da hata verdi.")),
+        ("no space left", _t("Diskte yer kalmadı.")),
+        ("getaddrinfo failed", _t("İnternet bağlantısı yok.")),
+        ("name or service not known", _t("İnternet bağlantısı yok.")),
     ]
-    for key, msg_key in table:
+    for key, tr in table:
         if key in low:
-            return t(msg_key)
-    return msg[:220] or t("unknown_error")
+            return tr
+    return msg[:220] or _t("Bilinmeyen hata")
 
 
 # --------------------------------------------------------------------------- bağlantılar
@@ -162,6 +162,27 @@ def open_path(path: str, select: bool = False) -> bool:
         return False
 
 
+LOG_FILE = CONFIG_DIR / "satsuma.log"
+
+
+def log_event(text: str) -> None:
+    """Hata ve yeniden denemeleri ~/.satsuma/satsuma.log dosyasına yazar (1 MB'ı geçince sıfırlanır)."""
+    try:
+        import time as _time
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        if LOG_FILE.exists() and LOG_FILE.stat().st_size > 1_000_000:
+            LOG_FILE.write_text("", encoding="utf-8")
+        try:
+            import yt_dlp
+            ver = yt_dlp.version.__version__
+        except Exception:
+            ver = "?"
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(f"{_time.strftime('%Y-%m-%d %H:%M:%S')}  v{__version__}  yt-dlp {ver}  {text}\n")
+    except Exception:
+        pass
+
+
 def default_download_dir() -> str:
     base = Path.home() / "Downloads"
     if not base.exists():
@@ -179,7 +200,8 @@ class Env:
     @staticmethod
     def _find_ffmpeg() -> str | None:
         here = Path(sys.executable).parent if FROZEN else APP_ROOT
-        for cand in (here / "ffmpeg.exe", here / "ffmpeg", here / "bin" / "ffmpeg.exe", here / "bin" / "ffmpeg"):
+        for cand in (here / "ffmpeg.exe", here / "ffmpeg", here / "bin" / "ffmpeg.exe", here / "bin" / "ffmpeg",
+                     here.parent / "bin" / "ffmpeg.exe"):
             if cand.is_file():
                 return str(cand)
         path = shutil.which("ffmpeg")
@@ -196,14 +218,12 @@ class Env:
         found: dict = {}
         home = Path.home()
         extra = {
-            "deno": [home / ".deno" / "bin" / "deno", home / ".deno" / "bin" / "deno.exe",
+            "deno": [APP_ROOT / "bin" / "deno.exe", APP_ROOT.parent / "bin" / "deno.exe", APP_ROOT / "bin" / "deno",
+                     home / ".deno" / "bin" / "deno", home / ".deno" / "bin" / "deno.exe",
                      Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Links" / "deno.exe"],
             "node": [],
             "bun": [home / ".bun" / "bin" / "bun", home / ".bun" / "bin" / "bun.exe"],
         }
-        if FROZEN:  # Windows kurulumu deno.exe'yi Satsuma.exe'nin yanına koyar
-            exe_dir = Path(sys.executable).parent
-            extra["deno"][:0] = [exe_dir / "deno.exe", exe_dir / "deno"]
         for name in ("deno", "node", "bun"):
             path = shutil.which(name) or next((str(p) for p in extra[name] if str(p) and p.is_file()), None)
             if path:
@@ -215,7 +235,7 @@ class Env:
 @dataclass
 class Settings:
     quality_mode: str = "default"      # ask | best | default
-    default_quality: str = "1080"
+    default_quality: str = "720"
     download_dir: str = field(default_factory=default_download_dir)
     container: str = "mp4"             # mp4 | mkv
     audio_format: str = "mp3"          # mp3 | m4a | opus
@@ -230,10 +250,12 @@ class Settings:
     playlist_link: str = "ask"         # ask | video | playlist
     cookies_browser: str = "none"
     theme: str = "dark"                # dark | light | system
+    language: str = "auto"             # auto | tr | en
     close_action: str = "quit"         # quit | tray
     minimize_to_tray: bool = False
     notify: bool = True
-    language: str = ""                 # tr | en  ("" = sistem diline göre)
+    check_updates: bool = True
+    last_update_check: float = 0.0
     version: str = __version__
 
     @classmethod
@@ -244,7 +266,10 @@ class Settings:
             except Exception:
                 continue
             names = {f.name for f in fields(cls)}
+            old_version = str(data.get("version") or "")
             s = cls(**{k: v for k, v in data.items() if k in names})
+            if not old_version.startswith("0.") and s.default_quality == "1080":
+                s.default_quality = "720"  # 0.3.0: yeni varsayılan 720p
             if src == LEGACY_SETTINGS and "YT İndirici" in s.download_dir:
                 s.download_dir = default_download_dir()
             s.version = __version__

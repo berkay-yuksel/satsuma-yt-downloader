@@ -4,7 +4,7 @@ from __future__ import annotations
 import sys
 import threading
 
-from .i18n import t
+from .i18n import t as _t
 
 
 class Tray:
@@ -19,11 +19,11 @@ class Tray:
             return
         try:
             menu = pystray.Menu(
-                pystray.MenuItem(t("tray_show"), lambda *_: on_show(), default=True),
-                pystray.MenuItem(t("tray_open_folder"), lambda *_: on_folder()),
-                pystray.MenuItem(t("tray_stop_all"), lambda *_: on_cancel_all()),
+                pystray.MenuItem(_t("Göster"), lambda *_: on_show(), default=True),
+                pystray.MenuItem(_t("İndirme klasörünü aç"), lambda *_: on_folder()),
+                pystray.MenuItem(_t("Tüm indirmeleri durdur"), lambda *_: on_cancel_all()),
                 pystray.Menu.SEPARATOR,
-                pystray.MenuItem(t("tray_quit"), lambda *_: on_quit()),
+                pystray.MenuItem(_t("Çıkış"), lambda *_: on_quit()),
             )
             self.icon = pystray.Icon("satsuma", image, title, menu)
             try:

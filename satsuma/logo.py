@@ -107,16 +107,36 @@ def make_logo(size: int = 256, arrow: bool = True) -> Image.Image:
     leaf = leaf.rotate(28, resample=Image.BICUBIC, expand=True)
     canvas.alpha_composite(leaf, (500, 34))
 
-    # indirme oku
+    # kıvrımlı ok: gövdenin sağ kenarını içeriden takip ederek aşağı iner
     if arrow:
+        cx, cy = (bx0 + bx1) / 2, (by0 + by1) / 2
+        rx, ry = (bx1 - bx0) / 2 - 108, (by1 - by0) / 2 - 104
+        a0, a1 = math.radians(-46), math.radians(40)
+        steps = 400
+        pts = [(cx + rx * math.cos(a0 + (a1 - a0) * i / steps), cy + ry * math.sin(a0 + (a1 - a0) * i / steps))
+               for i in range(steps + 1)]
+        ex, ey = pts[-1]
+        tx, ty = -rx * math.sin(a1), ry * math.cos(a1)          # uçtaki teğet (aşağı-sola)
+        tl = math.hypot(tx, ty)
+        tx, ty = tx / tl, ty / tl
+        nx, ny = -ty, tx
+        width, head_len, head_w = 60, 132, 100
+        shaft = [p for p in pts if (p[0] - ex) * tx + (p[1] - ey) * ty < -head_len * 0.35]
         ar = Image.new("RGBA", (S, S), (0, 0, 0, 0))
         ad = ImageDraw.Draw(ar)
-        cx, top, w = 512, 420, 120
-        ad.rounded_rectangle((cx - w // 2, top, cx + w // 2, top + 220), radius=36, fill=(255, 255, 255, 255))
-        ad.polygon([(cx - 190, top + 170), (cx + 190, top + 170), (cx, top + 370)], fill=(255, 255, 255, 255))
-        ad.rounded_rectangle((cx - 210, top + 400, cx + 210, top + 456), radius=28, fill=(255, 255, 255, 255))
-        sh = ar.split()[3].filter(ImageFilter.GaussianBlur(14)).point(lambda v: v * 0.35)
-        canvas.alpha_composite(Image.merge("RGBA", (*Image.new("RGB", (S, S), (150, 50, 0)).split(), sh)), (0, 10))
+        white = (255, 255, 255, 255)
+        r = width / 2
+        for sx, sy in shaft:  # pürüzsüz, yuvarlak uçlu gövde
+            ad.ellipse((sx - r, sy - r, sx + r, sy + r), fill=white)
+        base_x, base_y = ex - tx * head_len * 0.45, ey - ty * head_len * 0.45
+        tip = (ex + tx * head_len * 0.55, ey + ty * head_len * 0.55)
+        left = (base_x + nx * head_w, base_y + ny * head_w)
+        right = (base_x - nx * head_w, base_y - ny * head_w)
+        ad.polygon([tip, left, right], fill=white)
+        # ok ucunun köşelerini hafifçe yumuşat
+        ar = ar.filter(ImageFilter.GaussianBlur(0.8))
+        sh = ar.split()[3].filter(ImageFilter.GaussianBlur(16)).point(lambda v: v * 0.38)
+        canvas.alpha_composite(Image.merge("RGBA", (*Image.new("RGB", (S, S), (150, 50, 0)).split(), sh)), (6, 12))
         canvas.alpha_composite(ar)
 
     return canvas.resize((size, size), Image.LANCZOS)

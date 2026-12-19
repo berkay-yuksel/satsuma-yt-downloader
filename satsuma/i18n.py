@@ -1,499 +1,366 @@
 """Dil desteği (Türkçe / English).
 
-Kullanım:  from .i18n import t      t("key")  ya da  t("key", n=3)
-Etkin dil Settings.language ile belirlenir; set_lang() ile değiştirilir.
+Kaynak dil Türkçedir: koddaki metinler `t("Türkçe metin", ad=değer)` biçiminde yazılır,
+İngilizce karşılıkları aşağıdaki EN sözlüğündedir. Bir metnin çevirisi yoksa Türkçesi gösterilir.
+
+Dil, modül ilk yüklendiğinde (arayüz kurulmadan önce) bir kez belirlenir; değiştirmek için
+uygulama yeniden başlatılır. Öncelik sırası:
+  1. SATSUMA_LANG ortam değişkeni (tr / en)
+  2. Ayarlardaki "language" (auto dışında bir değerse)
+  3. Kurulum sihirbazında seçilen dil (Windows kayıt defteri: HKCU\\Software\\Satsuma\\Language)
+  4. Sistem dili (Türkçe ise tr, değilse en)
+
+Yeni dil eklemek: LANGUAGES'a ekleyin, EN gibi bir sözlük yazın ve CATALOGS'a koyun.
 """
 from __future__ import annotations
 
+import json
 import locale
 import os
+import sys
+from pathlib import Path
 
 LANGUAGES = {"tr": "Türkçe", "en": "English"}
-DEFAULT_LANG = "tr"
-
-_lang = DEFAULT_LANG
+_SETTINGS = Path.home() / ".satsuma" / "settings.json"
 
 
-def system_lang() -> str:
-    """Sistem dili Türkçe ise 'tr', değilse 'en'."""
-    cands = [os.environ.get(k, "") for k in ("LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE")]
+def _registry_language() -> str | None:
+    if not sys.platform.startswith("win"):
+        return None
     try:
-        cands.append(locale.getlocale()[0] or "")
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Satsuma") as k:
+            value, _ = winreg.QueryValueEx(k, "Language")
+            return str(value).lower()[:2]
     except Exception:
-        pass
-    if os.name == "nt":
+        return None
+
+
+def system_language() -> str:
+    candidates = []
+    if sys.platform.startswith("win"):
         try:
             import ctypes
             lcid = ctypes.windll.kernel32.GetUserDefaultUILanguage()
-            cands.append("tr" if (lcid & 0x3FF) == 0x1F else "en")
+            candidates.append(locale.windows_locale.get(lcid, ""))
         except Exception:
             pass
-    for c in cands:
-        if c:
-            return "tr" if c.lower().startswith(("tr", "turkish")) else "en"
-    return DEFAULT_LANG
+    for var in ("LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"):
+        candidates.append(os.environ.get(var, ""))
+    try:
+        candidates.append(locale.getlocale()[0] or "")
+    except Exception:
+        pass
+    for c in candidates:
+        c = (c or "").lower()
+        if c.startswith(("tr", "turkish")):
+            return "tr"
+        if c and c not in ("c", "posix", "c.utf-8"):
+            return "en"
+    return "en"
 
 
-def normalize(lang: str | None) -> str:
-    lang = (lang or "").strip().lower()[:2]
-    return lang if lang in LANGUAGES else system_lang()
+def detect_language() -> str:
+    env = os.environ.get("SATSUMA_LANG", "").lower()[:2]
+    if env in LANGUAGES:
+        return env
+    try:
+        saved = str(json.loads(_SETTINGS.read_text(encoding="utf-8")).get("language", "auto")).lower()
+        if saved in LANGUAGES:
+            return saved
+    except Exception:
+        pass
+    reg = _registry_language()
+    if reg in LANGUAGES:
+        return reg
+    return system_language()
 
 
-def set_lang(lang: str | None) -> str:
-    global _lang
-    _lang = normalize(lang)
-    return _lang
+def detect_language_for_auto() -> str:
+    """Ayar "auto" iken hangi dilin kullanılacağı (kurulumda seçilen ya da sistem dili)."""
+    return _registry_language() if _registry_language() in LANGUAGES else system_language()
 
 
-def get_lang() -> str:
-    return _lang
+LANG = detect_language()
 
 
-def t(key: str, **kw) -> str:
-    table = STRINGS.get(_lang) or STRINGS[DEFAULT_LANG]
-    s = table.get(key)
-    if s is None:
-        s = STRINGS[DEFAULT_LANG].get(key, key)
+def t(text: str, **kw) -> str:
+    """Metni geçerli dile çevirir; {ad} yer tutucularını kw ile doldurur."""
+    s = CATALOGS.get(LANG, {}).get(text, text)
     return s.format(**kw) if kw else s
 
 
-# =========================================================================== metinler
-STRINGS: dict[str, dict[str, str]] = {
-    "tr": {
-        # --- genel / giriş
-        "placeholder": "YouTube bağlantısını buraya yapıştırın — video, playlist ya da kanal.\n"
-                       "Birden fazla bağlantı için her satıra bir tane yazın.",
-        "paste": "Yapıştır",
-        "open_folder": "Klasörü aç",
-        "to_tray": "Tepsiye küçült",
-        "settings": "⚙  Ayarlar",
-        "back": "←  Geri",
-        "subtitle": "YouTube Downloader  ·  v{v}",
-        "banner_ffmpeg": "FFmpeg bulunamadı: 720p üstü, MP3 ve altyazı gömme çalışmaz. Kurulum: pip install imageio-ffmpeg",
-        "banner_deno": "Deno bulunamadı: YouTube'da bazı kaliteler eksik görünebilir. Kurulum programını yeniden çalıştırın ya da deno.com",
-        "queue_title": "İndirme kuyruğu",
-        "remove_selected": "Seçilenleri kaldır",
-        "stop_selected": "Seçilenleri durdur",
-        "clear_selection": "Seçimi temizle",
-        "queue_empty": "Kuyruk boş",
-        "queue_empty_hint": "Yukarıya bir bağlantı yapıştırın; kaliteyi ve boyutu görüp kuyruğa ekleyin.",
-        "clear_finished": "Tamamlananları temizle",
-        "stop_all": "Tümünü durdur",
-        "no_link_in_clipboard": "Panoda bağlantı yok",
-        "choose_quality_first": "Önce bir kalite seçin",
-        "added_n": "{n} öğe kuyruğa eklendi",
-        "added_one": "Kuyruğa eklendi",
-        "n_selected": "{n} seçili",
-        "stats_active": "{n} indiriliyor",
-        "stats_queued": "{n} sırada",
-        "stats_done": "{n} tamamlandı",
-        "stats_error": "{n} hatalı",
-        "tray_title_progress": "{app} — %{p} ({n} indirme)",
-        "pct": "%{p}",
-        "download_failed": "İndirilemedi.",
-        "download_word": "İndirme",
-        "downloaded_notify": "{name} indirildi.",
-        "tray_unavailable": "Sistem tepsisi bu sistemde kullanılamıyor",
-        "tray_not_found": "Sistem tepsisi bulunamadı; pencere küçültüldü",
-        "tray_hint": "Satsuma arka planda çalışmaya devam ediyor. Geri getirmek için simgeye tıklayın.",
-        "quit_confirm": "{n} indirme devam ediyor ya da sırada.\nÇıkarsanız yarım kalacaklar. Çıkılsın mı?",
-        "saved": "Kaydedildi ✓",
-        "settings_reset": "Ayarlar sıfırlandı",
-        "missing_package": "Eksik paket: {name}\n\nSatsuma'yı yeniden kurun (Windows: Setup.exe, macOS/Linux: install.sh).",
-        # --- tepsi
-        "tray_show": "Göster",
-        "tray_open_folder": "İndirme klasörünü aç",
-        "tray_stop_all": "Tüm indirmeleri durdur",
-        "tray_quit": "Çıkış",
-        # --- kart
-        "st_queued": "Sırada",
-        "st_downloading": "İndiriliyor",
-        "st_processing": "İşleniyor",
-        "st_done": "Tamamlandı",
-        "st_error": "Hata",
-        "st_cancelled": "İptal",
-        "m_play": "Oynat",
-        "m_reveal": "Klasörde göster",
-        "m_open_browser": "Tarayıcıda aç",
-        "m_copy_link": "Bağlantıyı kopyala",
-        "m_redownload": "Tekrar indir",
-        "m_cancel": "İptal et",
-        "m_remove_queue": "Kuyruktan kaldır",
-        "b_play": "▶  Oynat",
-        "b_retry": "Tekrar dene",
-        "b_remove": "Kaldır",
-        "b_cancel": "İptal",
-        "playlist_n": "Playlist · {n} video",
-        "video_i_of_n": "Video {i}/{n}",
-        "eta_left": "{t} kaldı",
-        "n_connections": "{n} bağlantı",
-        "processing_dots": "İşleniyor…",
-        "n_videos_downloaded": "{n} video indirildi",
-        "n_videos_failed": "{n} video indirilemedi",
-        "unknown_error": "Bilinmeyen hata",
-        "download_cancelled": "İndirme iptal edildi",
-        "with_subs": "Altyazılı",
-        "stopping": "Durduruluyor…",
-        # --- önizleme
-        "q_best": "En yüksek",
-        "q_audio": "Ses",
-        "audio_fmt": "Ses · {f}",
-        "audio_only": "sadece ses",
-        "probing": "Bağlantı inceleniyor… kaliteler ve dosya boyutları hesaplanıyor",
-        "only_this_video": "Sadece bu video",
-        "whole_playlist": "Tüm oynatma listesi",
-        "no_subs": "Altyazı yok",
-        "n_langs": "{n} dil",
-        "auto_suffix": "{l} (otomatik)",
-        "total_n_subs": "  ·  toplam {n} altyazı",
-        "subs_prefix": "Altyazı: ",
-        "n_links": "{n} bağlantı",
-        "n_probing": "{n} inceleniyor…",
-        "n_errors": "{n} hatalı",
-        "quality": "Kalite",
-        "pick_quality_hint": "İndirmek için bir kalite seçin",
-        "select_all": "Tümünü seç",
-        "select_none": "Hiçbiri",
-        "invert": "Tersine çevir",
-        "col_title": "Başlık",
-        "col_dur": "Süre",
-        "col_size": "Boyut",
-        "col_type": "Tür",
-        "unavailable": "kullanılamıyor",
-        "probing_short": "İnceleniyor…",
-        "error_word": "Hata",
-        "playlist_short": "Playlist · {n}",
-        "video_word": "Video",
-        "sizes_calc": "  ·  boyutlar hesaplanıyor {d}/{n}",
-        "n_of_m_selected": "{s}/{n} video seçili{calc}",
-        "also_subs": "Altyazıları da indir",
-        "cancel": "Vazgeç",
-        "add_to_queue": "Kuyruğa ekle",
-        "pick_quality_btn": "Önce kalite seçin",
-        "no_selected_video": "Seçili video yok",
-        "add_n_videos": "{n} videoyu kuyruğa ekle{size}",
-        "add_video": "Videoyu kuyruğa ekle{size}",
-        # --- ayarlar
-        "sec_language": "Dil / Language",
-        "lang_hint": "Arayüz dili hemen değişir.",
-        "language": "Dil",
-        "sec_resolution": "Çözünürlük",
-        "sec_resolution_hint": "Bağlantı yapıştırıldığında hangi kalitenin seçili geleceği. "
-                               "Video o kalitede yoksa mevcut olan en yakın alt kalite seçilir.",
-        "mode_ask": "Her indirmede sor (hiçbiri seçili gelmesin)",
-        "mode_best": "Her zaman en yüksek çözünürlük",
-        "mode_default": "Varsayılan çözünürlük",
-        "default_res": "Varsayılan çözünürlük",
-        "sec_download": "İndirme",
-        "folder": "Klasör",
-        "change": "Değiştir…",
-        "video_format": "Video biçimi",
-        "video_format_hint": "mp4 her yerde oynar; mkv tüm kodekleri olduğu gibi saklar",
-        "audio_format": "Ses biçimi",
-        "audio_format_hint": "“Ses” kalitesi seçildiğinde",
-        "parallel": "Parçalı indirme",
-        "parallel_hint": "Dosyayı parçalara bölüp aynı anda birden fazla bağlantıyla indirir, sonra birleştirir",
-        "connections": "Bağlantı sayısı",
-        "connections_hint": "Parça başına eşzamanlı bağlantı",
-        "concurrent": "Aynı anda indirilecek video",
-        "numbering": "Playlist videolarını numaralandır",
-        "numbering_hint": "001 - Başlık.mp4 (playlist kendi adıyla bir klasöre iner)",
-        "mixed_link": "Hem video hem liste içeren bağlantı",
-        "mixed_link_hint": "watch?v=…&list=… biçimindeki bağlantılar",
-        "pl_ask": "Sor",
-        "pl_video": "Sadece video",
-        "pl_playlist": "Tüm liste",
-        "sec_subs": "Altyazı",
-        "sec_subs_hint": "Dil kodlarını virgülle ayırın: tr,en,de — tüm diller için: all",
-        "subs_default": "Altyazıları varsayılan olarak indir",
-        "langs": "Diller",
-        "auto_subs": "Otomatik oluşturulan altyazıları da kullan",
-        "embed_subs": "Altyazıyı videoya göm",
-        "embed_subs_hint": "Kapalıysa video yanında ayrı .srt dosyası olur",
-        "sec_window": "Pencere ve görünüm",
-        "theme": "Tema",
-        "th_dark": "Koyu",
-        "th_light": "Açık",
-        "th_system": "Sistem",
-        "mac_unsupported": "macOS'ta desteklenmez",
-        "close_btn": "Kapat (✕) düğmesi",
-        "close_quit": "Uygulamadan çık",
-        "close_tray": "Tepsiye küçült",
-        "min_to_tray": "Simge durumuna küçültünce sistem tepsisine gönder",
-        "min_to_tray_hint": "İndirmeler arka planda sürer; tepsideki mandalinaya tıklayınca geri gelir",
-        "notify": "İndirme bitince bildirim göster",
-        "sec_shortcuts": "Kısayollar",
-        "sec_shortcuts_hint_win": "Masaüstüne ve Başlat menüsüne Satsuma kısayolu",
-        "sec_shortcuts_hint": "Masaüstüne ve uygulamalar menüsüne Satsuma kısayolu",
-        "sc_remove": "Kısayolları kaldır",
-        "sc_create": "Kısayol oluştur",
-        "sc_exists": "✓ Kısayollar mevcut",
-        "sc_none": "Henüz kısayol yok",
-        "sc_created": "Kısayol oluşturuldu",
-        "sc_failed": "Kısayol oluşturulamadı",
-        "sc_failed_msg": "Kısayol oluşturulamadı:\n{e}",
-        "sc_removed": "Kısayollar kaldırıldı",
-        "sec_advanced": "Gelişmiş",
-        "sec_advanced_hint": "Yaş kısıtlı videolar veya “bot olmadığınızı doğrulayın” hatası için "
-                             "tarayıcıdaki YouTube oturumunu kullanabilirsiniz",
-        "cookies_from": "Çerezleri şu tarayıcıdan al",
-        "update_ytdlp": "yt-dlp motorunu güncelle",
-        "update_ytdlp_hint": "YouTube değişiklik yaptığında indirmeler bozulursa",
-        "update": "Güncelle",
-        "comes_with_install": "Kurulumla gelir",
-        "updating": "Güncelleniyor…",
-        "updated_msg": "yt-dlp güncellendi. Değişikliğin geçerli olması için Satsuma'yı yeniden başlatın.",
-        "sec_about": "Hakkında",
-        "version_line": "Sürüm {v}   ·   yt-dlp {y}",
-        "ffmpeg_line": "FFmpeg: {x}",
-        "not_found": "✗ bulunamadı",
-        "js_line": "JavaScript: {x}",
-        "js_not_found": "✗ bulunamadı (Deno önerilir)",
-        "settings_line": "Ayarlar: {x}",
-        "github": "GitHub sayfası",
-        "releases": "Sürümler (indir)",
-        "changelog": "Sürüm notları",
-        "reset_defaults": "Varsayılanlara dön",
-        "reset_confirm": "Tüm ayarlar varsayılana dönsün mü?",
-        # --- motor
-        "pp_merger": "Video ve ses birleştiriliyor…",
-        "pp_extract_audio": "Ses dönüştürülüyor…",
-        "pp_embed_sub": "Altyazı gömülüyor…",
-        "pp_sub_convert": "Altyazı dönüştürülüyor…",
-        "pp_thumb": "Kapak resmi ekleniyor…",
-        "pp_metadata": "Bilgiler yazılıyor…",
-        "pp_move": "Son dokunuşlar…",
-        "no_info": "Bilgi alınamadı",
-        "private_or_deleted": "Özel ya da silinmiş",
-        "playlist_empty": "Playlist boş ya da erişilemiyor.",
-        "parallel_failed": "Parçalı indirme başarısız: {e}",
-        # --- hatalar (clean_error)
-        "err_bot": "YouTube bot doğrulaması istiyor. Ayarlar › Gelişmiş'ten tarayıcı çerezlerini seçin.",
-        "err_age": "Yaş kısıtlamalı video. Ayarlar › Gelişmiş'ten tarayıcı çerezlerini seçin.",
-        "err_private": "Bu video özel (gizli).",
-        "err_members": "Bu video yalnızca kanal üyelerine açık.",
-        "err_unavailable": "Video kullanılamıyor (kaldırılmış ya da bölge kısıtlı).",
-        "err_403": "Erişim reddedildi (403). Ayarlar › Gelişmiş'ten yt-dlp'yi güncelleyin.",
-        "err_429": "Çok fazla istek (429). Bir süre bekleyip tekrar deneyin.",
-        "err_unsupported": "Desteklenmeyen bağlantı.",
-        "err_invalid_url": "Geçersiz bağlantı.",
-        "err_ffmpeg": "FFmpeg gerekli ama bulunamadı ya da hata verdi.",
-        "err_disk": "Diskte yer kalmadı.",
-        "err_offline": "İnternet bağlantısı yok.",
-    },
-    "en": {
-        "placeholder": "Paste a YouTube link here — a video, playlist or channel.\n"
-                       "For several links, put one per line.",
-        "paste": "Paste",
-        "open_folder": "Open folder",
-        "to_tray": "Minimize to tray",
-        "settings": "⚙  Settings",
-        "back": "←  Back",
-        "subtitle": "YouTube Downloader  ·  v{v}",
-        "banner_ffmpeg": "FFmpeg not found: above-720p, MP3 and subtitle embedding won't work. Install: pip install imageio-ffmpeg",
-        "banner_deno": "Deno not found: some YouTube qualities may be missing. Re-run the installer or see deno.com",
-        "queue_title": "Download queue",
-        "remove_selected": "Remove selected",
-        "stop_selected": "Stop selected",
-        "clear_selection": "Clear selection",
-        "queue_empty": "Queue is empty",
-        "queue_empty_hint": "Paste a link above, check the quality and size, then add it to the queue.",
-        "clear_finished": "Clear finished",
-        "stop_all": "Stop all",
-        "no_link_in_clipboard": "No link in clipboard",
-        "choose_quality_first": "Choose a quality first",
-        "added_n": "{n} items added to the queue",
-        "added_one": "Added to the queue",
-        "n_selected": "{n} selected",
-        "stats_active": "{n} downloading",
-        "stats_queued": "{n} queued",
-        "stats_done": "{n} done",
-        "stats_error": "{n} failed",
-        "tray_title_progress": "{app} — {p}% ({n} downloads)",
-        "pct": "{p}%",
-        "download_failed": "Download failed.",
-        "download_word": "Download",
-        "downloaded_notify": "{name} downloaded.",
-        "tray_unavailable": "System tray is not available on this system",
-        "tray_not_found": "No system tray found; window minimized",
-        "tray_hint": "Satsuma keeps running in the background. Click the icon to bring it back.",
-        "quit_confirm": "{n} downloads are running or queued.\nThey will be left unfinished if you quit. Quit anyway?",
-        "saved": "Saved ✓",
-        "settings_reset": "Settings reset",
-        "missing_package": "Missing package: {name}\n\nReinstall Satsuma (Windows: Setup.exe, macOS/Linux: install.sh).",
-        "tray_show": "Show",
-        "tray_open_folder": "Open download folder",
-        "tray_stop_all": "Stop all downloads",
-        "tray_quit": "Quit",
-        "st_queued": "Queued",
-        "st_downloading": "Downloading",
-        "st_processing": "Processing",
-        "st_done": "Done",
-        "st_error": "Error",
-        "st_cancelled": "Cancelled",
-        "m_play": "Play",
-        "m_reveal": "Show in folder",
-        "m_open_browser": "Open in browser",
-        "m_copy_link": "Copy link",
-        "m_redownload": "Download again",
-        "m_cancel": "Cancel",
-        "m_remove_queue": "Remove from queue",
-        "b_play": "▶  Play",
-        "b_retry": "Retry",
-        "b_remove": "Remove",
-        "b_cancel": "Cancel",
-        "playlist_n": "Playlist · {n} videos",
-        "video_i_of_n": "Video {i}/{n}",
-        "eta_left": "{t} left",
-        "n_connections": "{n} connections",
-        "processing_dots": "Processing…",
-        "n_videos_downloaded": "{n} videos downloaded",
-        "n_videos_failed": "{n} videos failed",
-        "unknown_error": "Unknown error",
-        "download_cancelled": "Download cancelled",
-        "with_subs": "Subtitles",
-        "stopping": "Stopping…",
-        "q_best": "Best",
-        "q_audio": "Audio",
-        "audio_fmt": "Audio · {f}",
-        "audio_only": "audio only",
-        "probing": "Checking the link… working out qualities and file sizes",
-        "only_this_video": "This video only",
-        "whole_playlist": "Whole playlist",
-        "no_subs": "No subtitles",
-        "n_langs": "{n} languages",
-        "auto_suffix": "{l} (auto)",
-        "total_n_subs": "  ·  {n} subtitles in total",
-        "subs_prefix": "Subtitles: ",
-        "n_links": "{n} links",
-        "n_probing": "{n} checking…",
-        "n_errors": "{n} failed",
-        "quality": "Quality",
-        "pick_quality_hint": "Pick a quality to download",
-        "select_all": "Select all",
-        "select_none": "None",
-        "invert": "Invert",
-        "col_title": "Title",
-        "col_dur": "Length",
-        "col_size": "Size",
-        "col_type": "Type",
-        "unavailable": "unavailable",
-        "probing_short": "Checking…",
-        "error_word": "Error",
-        "playlist_short": "Playlist · {n}",
-        "video_word": "Video",
-        "sizes_calc": "  ·  calculating sizes {d}/{n}",
-        "n_of_m_selected": "{s}/{n} videos selected{calc}",
-        "also_subs": "Download subtitles too",
-        "cancel": "Cancel",
-        "add_to_queue": "Add to queue",
-        "pick_quality_btn": "Pick a quality first",
-        "no_selected_video": "No videos selected",
-        "add_n_videos": "Add {n} videos to queue{size}",
-        "add_video": "Add video to queue{size}",
-        "sec_language": "Dil / Language",
-        "lang_hint": "The interface language changes immediately.",
-        "language": "Language",
-        "sec_resolution": "Resolution",
-        "sec_resolution_hint": "Which quality is preselected when you paste a link. "
-                               "If the video doesn't have it, the closest lower quality is chosen.",
-        "mode_ask": "Ask every time (nothing preselected)",
-        "mode_best": "Always the highest resolution",
-        "mode_default": "Default resolution",
-        "default_res": "Default resolution",
-        "sec_download": "Download",
-        "folder": "Folder",
-        "change": "Change…",
-        "video_format": "Video format",
-        "video_format_hint": "mp4 plays everywhere; mkv keeps every codec as is",
-        "audio_format": "Audio format",
-        "audio_format_hint": "Used when the “Audio” quality is chosen",
-        "parallel": "Segmented download",
-        "parallel_hint": "Splits the file into parts, downloads them over several connections at once, then joins them",
-        "connections": "Connections",
-        "connections_hint": "Simultaneous connections per file",
-        "concurrent": "Videos downloaded at once",
-        "numbering": "Number playlist videos",
-        "numbering_hint": "001 - Title.mp4 (a playlist goes into a folder named after it)",
-        "mixed_link": "Links with both a video and a playlist",
-        "mixed_link_hint": "Links like watch?v=…&list=…",
-        "pl_ask": "Ask",
-        "pl_video": "Video only",
-        "pl_playlist": "Whole list",
-        "sec_subs": "Subtitles",
-        "sec_subs_hint": "Separate language codes with commas: tr,en,de — for all languages: all",
-        "subs_default": "Download subtitles by default",
-        "langs": "Languages",
-        "auto_subs": "Also use auto-generated subtitles",
-        "embed_subs": "Embed subtitles in the video",
-        "embed_subs_hint": "When off, a separate .srt file is saved next to the video",
-        "sec_window": "Window and appearance",
-        "theme": "Theme",
-        "th_dark": "Dark",
-        "th_light": "Light",
-        "th_system": "System",
-        "mac_unsupported": "Not supported on macOS",
-        "close_btn": "Close (✕) button",
-        "close_quit": "Quit the app",
-        "close_tray": "Minimize to tray",
-        "min_to_tray": "Send to the system tray when minimized",
-        "min_to_tray_hint": "Downloads keep going in the background; click the tangerine in the tray to bring it back",
-        "notify": "Show a notification when a download finishes",
-        "sec_shortcuts": "Shortcuts",
-        "sec_shortcuts_hint_win": "Satsuma shortcut on the desktop and in the Start menu",
-        "sec_shortcuts_hint": "Satsuma shortcut on the desktop and in the applications menu",
-        "sc_remove": "Remove shortcuts",
-        "sc_create": "Create shortcut",
-        "sc_exists": "✓ Shortcuts exist",
-        "sc_none": "No shortcuts yet",
-        "sc_created": "Shortcut created",
-        "sc_failed": "Couldn't create shortcut",
-        "sc_failed_msg": "Couldn't create shortcut:\n{e}",
-        "sc_removed": "Shortcuts removed",
-        "sec_advanced": "Advanced",
-        "sec_advanced_hint": "For age-restricted videos or the “confirm you're not a bot” error you can "
-                             "use your browser's YouTube session",
-        "cookies_from": "Take cookies from browser",
-        "update_ytdlp": "Update the yt-dlp engine",
-        "update_ytdlp_hint": "If downloads break after a YouTube change",
-        "update": "Update",
-        "comes_with_install": "Bundled with the build",
-        "updating": "Updating…",
-        "updated_msg": "yt-dlp was updated. Restart Satsuma for the change to take effect.",
-        "sec_about": "About",
-        "version_line": "Version {v}   ·   yt-dlp {y}",
-        "ffmpeg_line": "FFmpeg: {x}",
-        "not_found": "✗ not found",
-        "js_line": "JavaScript: {x}",
-        "js_not_found": "✗ not found (Deno recommended)",
-        "settings_line": "Settings: {x}",
-        "github": "GitHub page",
-        "releases": "Releases (download)",
-        "changelog": "Release notes",
-        "reset_defaults": "Restore defaults",
-        "reset_confirm": "Reset all settings to their defaults?",
-        "pp_merger": "Merging video and audio…",
-        "pp_extract_audio": "Converting audio…",
-        "pp_embed_sub": "Embedding subtitles…",
-        "pp_sub_convert": "Converting subtitles…",
-        "pp_thumb": "Adding cover image…",
-        "pp_metadata": "Writing metadata…",
-        "pp_move": "Finishing up…",
-        "no_info": "Couldn't get information",
-        "private_or_deleted": "Private or deleted",
-        "playlist_empty": "The playlist is empty or not accessible.",
-        "parallel_failed": "Segmented download failed: {e}",
-        "err_bot": "YouTube wants bot verification. Pick browser cookies in Settings › Advanced.",
-        "err_age": "Age-restricted video. Pick browser cookies in Settings › Advanced.",
-        "err_private": "This video is private.",
-        "err_members": "This video is for channel members only.",
-        "err_unavailable": "Video unavailable (removed or region-restricted).",
-        "err_403": "Access denied (403). Update yt-dlp in Settings › Advanced.",
-        "err_429": "Too many requests (429). Wait a while and try again.",
-        "err_unsupported": "Unsupported link.",
-        "err_invalid_url": "Invalid link.",
-        "err_ffmpeg": "FFmpeg is required but was not found or failed.",
-        "err_disk": "No space left on disk.",
-        "err_offline": "No internet connection.",
-    },
+def pct(frac: float) -> str:
+    """Yüzde: Türkçede %45, İngilizcede 45%."""
+    n = f"{frac * 100:.0f}"
+    return f"%{n}" if LANG == "tr" else f"{n}%"
+
+
+# =========================================================================== English
+EN = {
+    # --- giriş / önizleme
+    "YouTube bağlantısını buraya yapıştırın — video, playlist ya da kanal.\nBirden fazla bağlantı için her satıra bir tane yazın.":
+        "Paste a YouTube link here — a video, playlist or channel.\nFor several links, put one per line.",
+    "Yapıştır": "Paste",
+    "Bağlantı inceleniyor… kaliteler ve dosya boyutları hesaplanıyor": "Checking the link… working out qualities and file sizes",
+    "Tekrar dene": "Retry",
+    "Sadece bu video": "This video only",
+    "Tüm oynatma listesi": "Whole playlist",
+    "Altyazı yok": "No subtitles",
+    "Altyazı: ": "Subtitles: ",
+    "{n} dil": "{n} languages",
+    "{lang} (otomatik)": "{lang} (auto)",
+    "  ·  toplam {n} altyazı": "  ·  {n} subtitles in total",
+    "{n} bağlantı": "{n} links",
+    "{n} inceleniyor…": "checking {n}…",
+    "{n} hatalı": "{n} failed",
+    "Kalite": "Quality",
+    "İndirmek için bir kalite seçin": "Pick a quality to download",
+    "En yüksek": "Best",
+    "Ses": "Audio",
+    "Ses · {fmt}": "Audio · {fmt}",
+    "sadece ses": "audio only",
+    "Tümünü seç": "Select all",
+    "Hiçbiri": "None",
+    "Tersine çevir": "Invert",
+    "Başlık": "Title",
+    "Süre": "Length",
+    "Boyut": "Size",
+    "Tür": "Type",
+    "Video": "Video",
+    "kullanılamıyor": "unavailable",
+    "İnceleniyor…": "Checking…",
+    "Hata": "Error",
+    "Playlist · {n} video": "Playlist · {n} videos",
+    "Playlist · {n}": "Playlist · {n}",
+    "  ·  boyutlar hesaplanıyor {done}/{total}": "  ·  working out sizes {done}/{total}",
+    "{sel}/{total} video seçili{calc}": "{sel}/{total} videos selected{calc}",
+    "Altyazıları da indir": "Download subtitles too",
+    "Vazgeç": "Cancel",
+    "Kuyruğa ekle": "Add to queue",
+    "Önce kalite seçin": "Pick a quality first",
+    "Seçili video yok": "No videos selected",
+    "Videoyu kuyruğa ekle{size}": "Add video to queue{size}",
+    "{n} videoyu kuyruğa ekle{size}": "Add {n} videos to queue{size}",
+    "Panoda bağlantı yok": "No link on the clipboard",
+    "Önce bir kalite seçin": "Pick a quality first",
+    "{n} öğe kuyruğa eklendi": "{n} items added to the queue",
+    "Kuyruğa eklendi": "Added to the queue",
+
+    # --- kuyruk
+    "İndirme kuyruğu": "Download queue",
+    "Seçilenleri kaldır": "Remove selected",
+    "Seçilenleri durdur": "Stop selected",
+    "Seçimi temizle": "Clear selection",
+    "Kuyruk boş": "The queue is empty",
+    "Yukarıya bir bağlantı yapıştırın; kaliteyi ve boyutu görüp kuyruğa ekleyin.":
+        "Paste a link above, check the quality and size, then add it to the queue.",
+    "Tamamlananları temizle": "Clear finished",
+    "Tümünü durdur": "Stop all",
+    "{n} seçili": "{n} selected",
+    "{n} indiriliyor": "{n} downloading",
+    "{n} sırada": "{n} queued",
+    "{n} duraklatıldı": "{n} paused",
+    "{n} tamamlandı": "{n} done",
+    "{n} iniyor": "{n} downloading",
+    "{n} atlandı": "{n} skipped",
+    "Sırada": "Queued",
+    "İndiriliyor": "Downloading",
+    "İşleniyor": "Processing",
+    "İşleniyor…": "Processing…",
+    "Duraklatıldı": "Paused",
+    "Tamamlandı": "Done",
+    "Tamamlandı ✓": "Done ✓",
+    "İptal": "Cancel",
+    "İptal edildi": "Cancelled",
+    "Atlandı": "Skipped",
+    "Hata: ": "Error: ",
+    "Duraklatıldı  {p}": "Paused  {p}",
+    "Duraklatıldı · {p}": "Paused · {p}",
+    "kaldığı yerden devam eder": "will resume where it left off",
+    "{t} kaldı": "{t} left",
+    "{n} paralel bağlantı": "{n} connections",
+    "Bilinmeyen hata": "Unknown error",
+    "İndirme iptal edildi": "Download cancelled",
+    "Altyazılı": "With subtitles",
+    "İlerleme": "Progress",
+    "Durum": "Status",
+    "Duraklat": "Pause",
+    "Devam et": "Resume",
+    "▶  Devam et": "▶  Resume",
+    "Atla": "Skip",
+    "Öne al": "Move to top",
+    "Oynat": "Play",
+    "▶  Oynat": "▶  Play",
+    "{n} video seçili": "{n} videos selected",
+    "Satır seçip işlem yapın (Ctrl/Shift ile çoklu)": "Select rows to act on them (Ctrl/Shift for several)",
+    "Klasörde göster": "Show in folder",
+    "Tarayıcıda aç": "Open in browser",
+    "Bağlantıyı kopyala": "Copy link",
+    "Tekrar indir": "Download again",
+    "Hatalıları tekrar dene": "Retry failed",
+    "İptal et": "Cancel",
+    "Kuyruktan kaldır": "Remove from queue",
+    "Kaldır": "Remove",
+    "▴  Videoları gizle": "▴  Hide videos",
+    "▾  Videolar ({n})": "▾  Videos ({n})",
+    "Duraklatılıyor…": "Pausing…",
+    "Durduruluyor…": "Stopping…",
+    "İndirilemedi.": "Couldn't download.",
+    "İndirme": "Download",
+    "{name} playlist'i indirildi.": "Playlist {name} downloaded.",
+    "{name} indirildi.": "{name} downloaded.",
+    "{app} — {p} ({n} indirme)": "{app} — {p} ({n} downloads)",
+
+    # --- başlık / afiş / pencere
+    "Klasörü aç": "Open folder",
+    "Tepsiye küçült": "Minimize to tray",
+    "⚙  Ayarlar": "⚙  Settings",
+    "←  Geri": "←  Back",
+    "Kaydedildi ✓": "Saved ✓",
+    "FFmpeg bulunamadı: 720p üstü, MP3 ve altyazı gömme çalışmaz. Kurulum: pip install imageio-ffmpeg":
+        "FFmpeg not found: above 720p, MP3 and embedded subtitles won't work. Install: pip install imageio-ffmpeg",
+    "Deno bulunamadı: YouTube'da bazı kaliteler eksik görünebilir. Kurulum programını yeniden çalıştırın ya da deno.com":
+        "Deno not found: some YouTube qualities may be missing. Run the installer again or see deno.com",
+    "🍊  Yeni sürüm yayında: Satsuma v{new}  (kullandığınız: v{cur})": "🍊  New version available: Satsuma v{new}  (you have v{cur})",
+    "İndir": "Download",
+    "Neler yeni?": "What's new?",
+    "Satsuma v{v} yayında.": "Satsuma v{v} is out.",
+    "Ayarlar sıfırlandı": "Settings reset",
+    "Sistem tepsisi bu sistemde kullanılamıyor": "The system tray isn't available on this system",
+    "Sistem tepsisi bulunamadı; pencere küçültüldü": "No system tray found; the window was minimized",
+    "Satsuma arka planda çalışmaya devam ediyor. Geri getirmek için simgeye tıklayın.":
+        "Satsuma keeps running in the background. Click the icon to bring it back.",
+    "{n} indirme devam ediyor ya da sırada.\nÇıkarsanız yarım kalacaklar. Çıkılsın mı?":
+        "{n} downloads are running or queued.\nIf you quit they will stay unfinished. Quit anyway?",
+
+    # --- ayarlar
+    "Çözünürlük": "Resolution",
+    "Bağlantı yapıştırıldığında hangi kalitenin seçili geleceği. Video o kalitede yoksa mevcut olan en yakın alt kalite seçilir.":
+        "Which quality is preselected when you paste a link. If the video doesn't have it, the nearest lower quality is used.",
+    "Her indirmede sor (hiçbiri seçili gelmesin)": "Ask every time (nothing preselected)",
+    "Her zaman en yüksek çözünürlük": "Always the highest resolution",
+    "Varsayılan çözünürlük": "Default resolution",
+    "Klasör": "Folder",
+    "Değiştir…": "Change…",
+    "Video biçimi": "Video format",
+    "mp4 her yerde oynar; mkv tüm kodekleri olduğu gibi saklar": "mp4 plays everywhere; mkv keeps every codec as is",
+    "Ses biçimi": "Audio format",
+    "“Ses” kalitesi seçildiğinde": "When the “Audio” quality is chosen",
+    "Parçalı indirme": "Segmented download",
+    "Dosyayı parçalara bölüp aynı anda birden fazla bağlantıyla indirir, sonra birleştirir":
+        "Splits the file into parts, downloads them over several connections at once, then joins them",
+    "Bağlantı sayısı": "Connections",
+    "Parça başına eşzamanlı bağlantı": "Simultaneous connections per file",
+    "Aynı anda indirilecek video": "Videos downloaded at once",
+    "Playlist videolarını numaralandır": "Number playlist videos",
+    "001 - Başlık.mp4 (playlist kendi adıyla bir klasöre iner)": "001 - Title.mp4 (a playlist goes into a folder named after it)",
+    "Hem video hem liste içeren bağlantı": "Links with both a video and a playlist",
+    "watch?v=…&list=… biçimindeki bağlantılar": "Links like watch?v=…&list=…",
+    "Sor": "Ask",
+    "Sadece video": "Video only",
+    "Tüm liste": "Whole list",
+    "Altyazı": "Subtitles",
+    "Dil kodlarını virgülle ayırın: tr,en,de — tüm diller için: all": "Separate language codes with commas: en,tr,de — for every language: all",
+    "Altyazıları varsayılan olarak indir": "Download subtitles by default",
+    "Diller": "Languages",
+    "Otomatik oluşturulan altyazıları da kullan": "Also use auto-generated subtitles",
+    "Altyazıyı videoya göm": "Embed subtitles in the video",
+    "Kapalıysa video yanında ayrı .srt dosyası olur": "When off, a separate .srt file is saved next to the video",
+    "Pencere ve görünüm": "Window and appearance",
+    "Dil": "Language",
+    "Değişiklik yeniden başlatınca uygulanır": "Applies after a restart",
+    "Otomatik": "Automatic",
+    "Dil değişikliği için Satsuma yeniden başlatılsın mı?": "Restart Satsuma to switch the language?",
+    "Tema": "Theme",
+    "Koyu": "Dark",
+    "Açık": "Light",
+    "Sistem": "System",
+    "Kapat (✕) düğmesi": "Close (✕) button",
+    "macOS'ta desteklenmez": "Not supported on macOS",
+    "Uygulamadan çık": "Quit the app",
+    "Simge durumuna küçültünce sistem tepsisine gönder": "Send to the system tray when minimized",
+    "İndirmeler arka planda sürer; tepsideki mandalinaya tıklayınca geri gelir":
+        "Downloads continue in the background; click the tangerine in the tray to bring it back",
+    "İndirme bitince bildirim göster": "Notify when a download finishes",
+    "Kısayollar": "Shortcuts",
+    "Masaüstüne ve Başlat menüsüne Satsuma kısayolu": "Satsuma shortcut on the desktop and in the Start menu",
+    "Masaüstüne ve uygulamalar menüsüne Satsuma kısayolu": "Satsuma shortcut on the desktop and in the applications menu",
+    "Kısayolları kaldır": "Remove shortcuts",
+    "Kısayol oluştur": "Create shortcuts",
+    "✓ Kısayollar mevcut": "✓ Shortcuts exist",
+    "Henüz kısayol yok": "No shortcuts yet",
+    "Kısayol oluşturuldu": "Shortcuts created",
+    "Kısayol oluşturulamadı": "Couldn't create shortcuts",
+    "Kısayol oluşturulamadı:\n{err}": "Couldn't create shortcuts:\n{err}",
+    "Kısayollar kaldırıldı": "Shortcuts removed",
+    "Gelişmiş": "Advanced",
+    "Yaş kısıtlı videolar veya “bot olmadığınızı doğrulayın” hatası için tarayıcıdaki YouTube oturumunu kullanabilirsiniz":
+        "For age-restricted videos or the “confirm you're not a bot” error, you can use your browser's YouTube session",
+    "Çerezleri şu tarayıcıdan al": "Take cookies from this browser",
+    "yt-dlp motorunu güncelle": "Update the yt-dlp engine",
+    "YouTube değişiklik yaptığında indirmeler bozulursa": "If downloads break after a YouTube change",
+    "Güncelle": "Update",
+    "Güncelleniyor…": "Updating…",
+    "Kurulumla gelir": "Comes with the installer",
+    "yt-dlp güncellendi. Değişikliğin geçerli olması için Satsuma'yı yeniden başlatın.":
+        "yt-dlp was updated. Restart Satsuma for the change to take effect.",
+    "Tüm ayarlar varsayılana dönsün mü?": "Reset all settings to their defaults?",
+    "Hakkında": "About",
+    "Geliştirici: {author}  ·  ": "Developer: {author}  ·  ",
+    "✗ (Deno önerilir)": "✗ (Deno recommended)",
+    "Ayarlar: {path}": "Settings: {path}",
+    "GitHub'da aç": "Open on GitHub",
+    "Güncellemeleri denetle": "Check for updates",
+    "Sorun bildir": "Report a problem",
+    "Sürüm notları": "Release notes",
+    "Varsayılanlara dön": "Reset to defaults",
+    "Açılışta güncellemeleri denetle": "Check for updates at startup",
+    "Günde en fazla bir kez GitHub'daki son sürüme bakar": "Looks up the latest version on GitHub at most once a day",
+    "Denetleniyor…": "Checking…",
+    "Denetlenemedi: internet bağlantısını kontrol edin": "Couldn't check: please check your internet connection",
+    "Yeni sürüm var: v{v} — üstteki bildirimden indirebilirsiniz": "New version available: v{v} — download it from the banner at the top",
+    "✓ En güncel sürümü kullanıyorsunuz (v{v})": "✓ You're on the latest version (v{v})",
+
+    # --- tepsi
+    "Göster": "Show",
+    "İndirme klasörünü aç": "Open download folder",
+    "Tüm indirmeleri durdur": "Stop all downloads",
+    "Çıkış": "Quit",
+
+    # --- motor / hatalar
+    "Video ve ses birleştiriliyor…": "Merging video and audio…",
+    "Ses dönüştürülüyor…": "Converting audio…",
+    "Altyazı gömülüyor…": "Embedding subtitles…",
+    "Altyazı dönüştürülüyor…": "Converting subtitles…",
+    "Kapak resmi ekleniyor…": "Adding cover art…",
+    "Bilgiler yazılıyor…": "Writing metadata…",
+    "Son dokunuşlar…": "Finishing up…",
+    "Bilgi alınamadı": "Couldn't get information",
+    "Özel ya da silinmiş": "Private or deleted",
+    "Playlist boş ya da erişilemiyor.": "The playlist is empty or unavailable.",
+    "YouTube bot doğrulaması istiyor. Ayarlar › Gelişmiş'ten tarayıcı çerezlerini seçin.":
+        "YouTube wants bot verification. Choose browser cookies in Settings › Advanced.",
+    "Yaş kısıtlamalı video. Ayarlar › Gelişmiş'ten tarayıcı çerezlerini seçin.":
+        "Age-restricted video. Choose browser cookies in Settings › Advanced.",
+    "Bu video özel (gizli).": "This video is private.",
+    "Bu video yalnızca kanal üyelerine açık.": "This video is for channel members only.",
+    "Video kullanılamıyor (kaldırılmış ya da bölge kısıtlı).": "Video unavailable (removed or region-locked).",
+    "Erişim reddedildi (403). Ayarlar › Gelişmiş'ten yt-dlp'yi güncelleyin.":
+        "Access denied (403). Update yt-dlp in Settings › Advanced.",
+    "Çok fazla istek (429). Bir süre bekleyip tekrar deneyin.": "Too many requests (429). Wait a while and try again.",
+    "Desteklenmeyen bağlantı.": "Unsupported link.",
+    "Geçersiz bağlantı.": "Invalid link.",
+    "FFmpeg gerekli ama bulunamadı ya da hata verdi.": "FFmpeg is needed but wasn't found or failed.",
+    "Diskte yer kalmadı.": "The disk is full.",
+    "İnternet bağlantısı yok.": "No internet connection.",
+    "Parçalı indirme yarım kaldı: {err}": "Segmented download didn't finish: {err}",
+    "Beklenmeyen yanıt: {status}": "Unexpected response: {status}",
+    "Bağlantı erken kapandı": "The connection closed early",
+    "Erişim reddedildi (403). {s} sn sonra {n} bağlantıyla kaldığı yerden devam edilecek… ({a}/{b})":
+        "Access denied (403). Resuming in {s}s with {n} connections… ({a}/{b})",
+    "Günlük dosyasını aç": "Open log file",
+    "Sorun olursa bu dosyayı paylaşın": "If something goes wrong, share this file",
 }
+
+CATALOGS = {"en": EN}

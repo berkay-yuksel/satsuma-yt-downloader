@@ -14,21 +14,25 @@ from PIL import Image, ImageDraw
 from yt_dlp.postprocessor import PostProcessor
 from yt_dlp.utils import DownloadCancelled
 
-from .common import TIERS, Env, Settings, clean_error
-from .i18n import t
+import copy
+
+from .common import TIERS, Env, Settings, clean_error, log_event
+from .i18n import t as _t
 from .parallel import SatsumaYDL
+
+RETRY_WAITS = (5, 15, 30)   # 403 sonrası bekleme süreleri (sn); her denemede bağlantı yarıya iner
 
 SIDE_EXT = (".vtt", ".srt", ".ttml", ".srv1", ".srv2", ".srv3", ".json3",
             ".ass", ".lrc", ".jpg", ".jpeg", ".png", ".webp")
 
 PP_LABELS = {
-    "Merger": "pp_merger",
-    "ExtractAudio": "pp_extract_audio",
-    "EmbedSubtitle": "pp_embed_sub",
-    "SubtitlesConvertor": "pp_sub_convert",
-    "EmbedThumbnail": "pp_thumb",
-    "Metadata": "pp_metadata",
-    "MoveFiles": "pp_move",
+    "Merger": _t("Video ve ses birleştiriliyor…"),
+    "ExtractAudio": _t("Ses dönüştürülüyor…"),
+    "EmbedSubtitle": _t("Altyazı gömülüyor…"),
+    "SubtitlesConvertor": _t("Altyazı dönüştürülüyor…"),
+    "EmbedThumbnail": _t("Kapak resmi ekleniyor…"),
+    "Metadata": _t("Bilgiler yazılıyor…"),
+    "MoveFiles": _t("Son dokunuşlar…"),
 }
 
 
@@ -94,7 +98,16 @@ class Task:
     title: str = ""
     thumb: object = None
     est_size: int = 0
-    status: str = "queued"   # queued | downloading | processing | done | error | cancelled
+    status: str = "queued"   # queued | downloading | processing | paused | done | error | cancelled
+    # playlist: grup görevi ve alt görevleri (her video ayrı görev)
+    is_group: bool = False
+    parent: int = 0
+    children: list = field(default_factory=list)
+    folder: str = ""
+    entry_index: int = 0
+    duration: float | None = None
+    expanded: bool = True
+    pause_requested: bool = False
     index: int = 0
     progress: float = 0.0
     speed: float | None = None
@@ -116,11 +129,16 @@ class Task:
     def finished(self) -> bool:
         return self.status in ("done", "error", "cancelled")
 
+    @property
+    def waiting(self) -> bool:
+        return self.status in ("queued", "paused")
+
 
 # =========================================================================== yardımcılar
 class Log:
     def __init__(self) -> None:
-        self.errors: list[str] = []
+        self.errors: list[str] = []   # kullanıcıya gösterilecek (çevrilmiş) mesajlar
+        self.raw: list[str] = []      # ham mesajlar (403 tespiti ve günlük dosyası için)
 
     def debug(self, msg):
         pass
@@ -132,7 +150,13 @@ class Log:
         pass
 
     def error(self, msg):
+        self.raw.append(str(msg))
         self.errors.append(clean_error(msg))
+
+    def forbidden(self) -> bool:
+        """Son hata YouTube'un reddi (403/429) mi? Bu durumda taze adresle yeniden denenebilir."""
+        text = " ".join(self.raw[-3:]).lower()
+        return any(k in text for k in ("http error 403", "http error 429", "forbidden", "too many requests"))
 
 
 class _Collector(PostProcessor):
@@ -283,7 +307,7 @@ def probe(url: str, noplaylist: bool, s: Settings, env: Env) -> Media:
     with SatsumaYDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
     if not info:
-        raise RuntimeError(log.errors[-1] if log.errors else t("no_info"))
+        raise RuntimeError(log.errors[-1] if log.errors else _t("Bilgi alınamadı"))
     m = Media(url=url, title=info.get("title") or url,
               uploader=info.get("uploader") or info.get("channel") or "", noplaylist=noplaylist)
     if info.get("_type") == "playlist" or "entries" in info:
@@ -297,10 +321,10 @@ def probe(url: str, noplaylist: bool, s: Settings, env: Env) -> Media:
             title = e.get("title") or f"Video {i}"
             ent = Entry(index=i, url=eurl, title=title, duration=e.get("duration"))
             if title in ("[Private video]", "[Deleted video]"):
-                ent.state, ent.error, ent.selected = "error", t("private_or_deleted"), False
+                ent.state, ent.error, ent.selected = "error", _t("Özel ya da silinmiş"), False
             m.entries.append(ent)
         if not m.entries:
-            raise RuntimeError(t("playlist_empty"))
+            raise RuntimeError(_t("Playlist boş ya da erişilemiyor."))
         first = next((e for e in (info.get("entries") or []) if e), {})
         m.thumb = fetch_thumbnail(info if info.get("thumbnails") else first, first.get("id"))
         m.duration = sum(e.duration or 0 for e in m.entries) or None
@@ -332,7 +356,10 @@ def probe_entry(entry: Entry, s: Settings, env: Env) -> None:
 # =========================================================================== indirme
 def build_download_opts(task: Task, s: Settings, env: Env, log: Log, phook, pphook) -> dict:
     out = Path(s.download_dir).expanduser()
-    if task.is_playlist:
+    if task.folder:  # playlist alt görevi: playlist klasörüne, sıra numarasıyla
+        prefix = f"{task.entry_index:03d} - " if s.playlist_numbering and task.entry_index else ""
+        tmpl = str(out / task.folder / (prefix.replace("%", "%%") + "%(title)s.%(ext)s"))
+    elif task.is_playlist:
         name = ("%(playlist_index)03d - " if s.playlist_numbering else "") + "%(title)s.%(ext)s"
         tmpl = str(out / "%(playlist_title,playlist_id)s" / name)
     else:
@@ -389,6 +416,7 @@ def worker_download(task: Task, s: Settings, env: Env, emit) -> None:
     log = Log()
     last = [0.0]
     seen_items: list = []
+    tmpfiles: set = set()
 
     def check_cancel():
         if task.cancel_event.is_set():
@@ -400,6 +428,8 @@ def worker_download(task: Task, s: Settings, env: Env, emit) -> None:
             return
         if (d.get("filename") or "").lower().endswith(SIDE_EXT):
             return
+        if d.get("tmpfilename"):
+            tmpfiles.add(d["tmpfilename"])
         now = time.monotonic()
         if now - last[0] < 0.2:
             return
@@ -441,28 +471,68 @@ def worker_download(task: Task, s: Settings, env: Env, emit) -> None:
         if d.get("status") == "started":
             label = PP_LABELS.get(d.get("postprocessor"))
             if label:
-                emit((task.id, "stage", t(label)))
+                emit((task.id, "stage", label))
+
+    produced: list = []
 
     def on_file(path):
         if path:
+            produced.append(path)
             emit((task.id, "file", path))
 
-    try:
-        Path(s.download_dir).expanduser().mkdir(parents=True, exist_ok=True)
-        opts = build_download_opts(task, s, env, log, phook, pphook)
-        with SatsumaYDL(opts) as ydl:
-            ydl.add_post_processor(_Collector(on_file), when="after_move")
-            ydl.download([task.url])
-    except DownloadCancelled:
+    def cancelled() -> None:
+        _cleanup(task, tmpfiles)
         emit((task.id, "cancelled", None))
-        return
-    except Exception as exc:
+
+    Path(s.download_dir).expanduser().mkdir(parents=True, exist_ok=True)
+    conns = s.connections if s.parallel else 1
+    waits = RETRY_WAITS
+    for attempt in range(len(waits) + 1):
+        log = Log()
+        s_try = copy.copy(s)
+        s_try.connections = max(1, conns)
+        s_try.parallel = conns > 1
+        try:
+            opts = build_download_opts(task, s_try, env, log, phook, pphook)
+            with SatsumaYDL(opts) as ydl:
+                ydl.add_post_processor(_Collector(on_file), when="after_move")
+                ydl.download([task.url])
+        except DownloadCancelled:
+            return cancelled()
+        except Exception as exc:
+            if task.cancel_event.is_set():
+                return cancelled()
+            log.raw.append(str(exc))
+            log.errors.append(clean_error(exc))
         if task.cancel_event.is_set():
-            emit((task.id, "cancelled", None))
-        else:
-            emit((task.id, "finished", {"errors": log.errors + [clean_error(exc)]}))
+            return cancelled()
+        if log.raw:
+            log_event(f"HATA [{task.url}] deneme {attempt + 1}, {conns} bağlantı: {log.raw[-1]}")
+        if produced or not log.forbidden() or attempt == len(waits):
+            break
+        # YouTube reddetti: bekle, taze adres al, bağlantıyı yarıya indir, kaldığı yerden devam et
+        wait = waits[attempt]
+        conns = max(1, conns // 2)
+        log_event(f"YENİDEN DENEME [{task.url}] {wait} sn sonra, {conns} bağlantı")
+        for left in range(wait * 4, 0, -1):
+            if left % 4 == 0:
+                emit((task.id, "stage", _t("Erişim reddedildi (403). {s} sn sonra {n} bağlantıyla kaldığı yerden devam edilecek… ({a}/{b})",
+                                         s=left // 4, n=conns, a=attempt + 2, b=len(waits) + 1)))
+            time.sleep(0.25)
+            if task.cancel_event.is_set():
+                return cancelled()
+    emit((task.id, "finished", {"errors": log.errors}))
+
+
+def _cleanup(task: Task, tmpfiles: set) -> None:
+    """İptalde yarım dosyaları siler; duraklatmada devam edebilmek için korur."""
+    if task.pause_requested:
         return
-    if task.cancel_event.is_set():
-        emit((task.id, "cancelled", None))
-    else:
-        emit((task.id, "finished", {"errors": log.errors}))
+    import os
+    for p in tmpfiles:
+        for f in (p, p + ".satsuma", p + ".ytdl"):
+            try:
+                if os.path.exists(f):
+                    os.remove(f)
+            except OSError:
+                pass

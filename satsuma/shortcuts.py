@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .common import APP_ROOT, ASSETS_DIR, FROZEN, IS_MAC, IS_WIN
 from .logo import save_assets
+from . import winshell
 from .version import APP_FULL_NAME, APP_ID, APP_NAME, __version__
 
 
@@ -18,6 +19,9 @@ def launcher() -> tuple[str, list[str], str]:
     """(çalıştırılabilir, argümanlar, çalışma klasörü)"""
     if FROZEN:
         return sys.executable, [], str(Path(sys.executable).parent)
+    launcher_exe = APP_ROOT.parent / "Satsuma.exe"  # Setup.exe ile kurulmuş: mandalina simgeli başlatıcı
+    if IS_WIN and launcher_exe.is_file():
+        return str(launcher_exe), [], str(APP_ROOT.parent)
     exe = Path(sys.executable)
     if IS_WIN:
         pyw = exe.with_name("pythonw.exe")
@@ -71,30 +75,6 @@ def _win_lnk(path: Path, exe: str, args: list[str], workdir: str, icon: str) -> 
     )
     subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
                    check=True, capture_output=True, timeout=30, creationflags=0x08000000)
-    _win_set_id(path)
-
-
-def _win_set_id(path: Path) -> None:
-    """Kısayola uygulama kimliğini yazar; böylece görev çubuğuna sabitlenince Python değil Satsuma simgesi çıkar."""
-    try:
-        from .winprops import set_shortcut_id
-        set_shortcut_id(str(path), APP_ID)
-    except Exception:
-        pass
-
-
-def relaunch_command() -> str:
-    """Görev çubuğundan açılırken çalıştırılacak tam komut satırı."""
-    exe, args, _ = launcher()
-    return subprocess.list2cmdline([exe, *args])
-
-
-def ensure_ids() -> None:
-    """Eski sürümün oluşturduğu kısayollara da kimliği ekler (Windows, açılışta arka planda çağrılır)."""
-    if IS_WIN:
-        for p in _targets().values():
-            if p.is_file():
-                _win_set_id(p)
 
 
 def _mac_app(app: Path, exe: str, args: list[str], workdir: str, icns: str | None) -> None:
@@ -140,6 +120,7 @@ def install(desktop: bool = True, menu: bool = True) -> list[str]:
         for key, want in (("desktop", desktop), ("menu", menu)):
             if want:
                 _win_lnk(t[key], exe, args, workdir, str(assets["ico"]))
+                winshell.set_shortcut_app_id(str(t[key]), APP_ID)
                 made.append(str(t[key]))
     elif IS_MAC:
         _mac_app(t["app"], exe, args, workdir, str(assets.get("icns")) if assets.get("icns") else None)
@@ -170,6 +151,18 @@ def uninstall() -> list[str]:
         except Exception:
             pass
     return removed
+
+
+def fix_app_ids() -> None:
+    """Var olan Satsuma kısayollarına (Setup'ın oluşturdukları dahil) görev çubuğu kimliğini yazar."""
+    if not IS_WIN:
+        return
+    try:
+        for p in _targets().values():
+            if p.is_file():
+                winshell.set_shortcut_app_id(str(p), APP_ID)
+    except Exception:
+        pass
 
 
 def installed() -> bool:

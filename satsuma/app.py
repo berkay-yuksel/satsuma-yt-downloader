@@ -17,19 +17,25 @@ from tkinter import font as tkfont
 import customtkinter as ctk
 import yt_dlp
 from PIL import ImageTk
+from yt_dlp.utils import sanitize_filename
 
-from . import shortcuts, single
+from . import shortcuts, single, winshell
+from .i18n import LANG, LANGUAGES, pct
+from .i18n import detect_language_for_auto
+from .i18n import t as tr
 from .common import (ACCENT, ACCENT_H, ACCENT_SOFT, APP_ROOT, ASSETS_DIR, BG, BORDER, CARD, CARD2, CARD3,
                      CONFIG_DIR, DEFAULT_CHOICES, FROZEN, GREEN, IS_MAC, IS_WIN, MUTED, RED, TEXT, TIER_NAMES,
                      TRACK, YELLOW, Env, Settings, clean_error, extract_urls, fmt_size, fmt_time, link_kind,
-                     open_path, quality_label)
+                     open_path, quality_label, LOG_FILE, log_event)
 from .engine import Entry, Media, Task, probe, probe_entry, worker_download
-from .i18n import LANGUAGES, get_lang, set_lang, t
-
-_t = t  # "t" adı birçok yerde görev (Task) değişkeni olarak kullanılıyor
 from .logo import make_logo, save_assets
 from .tray import Tray
-from .version import APP_FULL_NAME, APP_ID, APP_NAME, RELEASES_URL, REPO_URL, __version__
+from . import updates
+from .version import (APP_FULL_NAME, APP_ID, APP_NAME, AUTHOR, ISSUES_URL, RELEASES_URL, REPO_URL,
+                      __version__)
+
+PLACEHOLDER = tr("YouTube bağlantısını buraya yapıştırın — video, playlist ya da kanal.\n"
+                "Birden fazla bağlantı için her satıra bir tane yazın.")
 
 
 def pick(mode_color):
@@ -68,15 +74,84 @@ def primary(master, text, command, f: Fonts, width=0, height=38, **kw):
                          text_color_disabled=("#F4E7DC", "#8C6A52"), font=f.bodyb, **kw)
 
 
+# =========================================================================== tablo stili
+def style_tree(widget, fonts: "Fonts") -> str:
+    style = ttk.Style(widget)
+    try:
+        style.theme_use("clam")
+    except tk.TclError:
+        pass
+    scale = ctk.ScalingTracker.get_widget_scaling(widget)
+    name = "Satsuma.Treeview"
+    bg, fg = pick(CARD2), pick(TEXT)
+    style.configure(name, background=bg, fieldbackground=bg, foreground=fg, borderwidth=0,
+                    rowheight=int(26 * scale), font=(fonts.family, 10))
+    style.configure(name + ".Heading", background=pick(CARD3), foreground=pick(MUTED), relief="flat",
+                    font=(fonts.family, 9, "bold"), borderwidth=0)
+    style.map(name, background=[("selected", pick(ACCENT_SOFT))], foreground=[("selected", fg)])
+    style.map(name + ".Heading", background=[("active", pick(CARD3))])
+    style.layout(name, [("Treeview.treearea", {"sticky": "nswe"})])
+    return name
+
+
+def make_tree(owner, parent, fonts, columns, widths, height=7, selectmode="browse"):
+    """Kenarlıklı çerçeve içinde tema uyumlu Treeview + kaydırma çubuğu. (frame, tree) döner."""
+    name = style_tree(owner, fonts)
+    frame = ctk.CTkFrame(parent, fg_color=CARD2, corner_radius=10)
+    frame.grid_columnconfigure(0, weight=1)
+    tree = ttk.Treeview(frame, columns=[c for c, _ in columns], show="headings", height=height,
+                        style=name, selectmode=selectmode)
+    for (cid, head), (w, stretch, anchor) in zip(columns, widths):
+        tree.heading(cid, text=head, anchor=anchor)
+        tree.column(cid, width=w, stretch=stretch, anchor=anchor)
+    tree.grid(row=0, column=0, sticky="nsew", padx=6, pady=6)
+    sb = ctk.CTkScrollbar(frame, command=tree.yview, button_color=CARD3, button_hover_color=MUTED)
+    sb.grid(row=0, column=1, sticky="ns", pady=6)
+    tree.configure(yscrollcommand=sb.set)
+    for tag, color in (("off", MUTED), ("err", RED), ("ok", GREEN), ("run", ACCENT), ("wait", YELLOW)):
+        tree.tag_configure(tag, foreground=pick(color))
+    return frame, tree
+
+
+def text_bar(frac: float, width: int = 10) -> str:
+    n = max(0, min(width, round(frac * width)))
+    return "▰" * n + "▱" * (width - n)
+
+
 # =========================================================================== kuyruk kartı
 STATUS_STYLE = {
-    "queued": ("st_queued", MUTED),
-    "downloading": ("st_downloading", ACCENT),
-    "processing": ("st_processing", YELLOW),
-    "done": ("st_done", GREEN),
-    "error": ("st_error", RED),
-    "cancelled": ("st_cancelled", MUTED),
+    "queued": (tr("Sırada"), MUTED),
+    "downloading": (tr("İndiriliyor"), ACCENT),
+    "processing": (tr("İşleniyor"), YELLOW),
+    "paused": (tr("Duraklatıldı"), YELLOW),
+    "done": (tr("Tamamlandı"), GREEN),
+    "error": (tr("Hata"), RED),
+    "cancelled": (tr("İptal edildi"), MUTED),
 }
+
+
+def child_status_text(c: Task) -> tuple[str, str, str]:
+    """(durum, ilerleme, etiket) — playlist tablosundaki bir video satırı için."""
+    if c.status == "downloading":
+        bits = [pct(c.progress)]
+        if c.speed:
+            bits.append(f"{fmt_size(c.speed)}/s")
+        if c.eta is not None:
+            bits.append(f"{fmt_time(c.eta)}")
+        return "  ".join(bits), text_bar(c.progress), "run"
+    if c.status == "processing":
+        return (c.stage or tr("İşleniyor…")).rstrip("…") + "…", text_bar(c.progress), "wait"
+    if c.status == "queued":
+        return tr("Sırada"), text_bar(0), "off"
+    if c.status == "paused":
+        return tr("Duraklatıldı  {p}", p=pct(c.progress)), text_bar(c.progress), "wait"
+    if c.status == "done":
+        return tr("Tamamlandı ✓"), text_bar(1), "ok"
+    if c.status == "error":
+        return tr("Hata: ") + (c.error or "?"), "", "err"
+    if c.status == "cancelled":
+        return tr("Atlandı"), "", "off"
+    return c.status, "", ""
 
 
 class TaskCard(ctk.CTkFrame):
@@ -116,6 +191,11 @@ class TaskCard(ctk.CTkFrame):
         self._last_w = 0
         top.bind("<Configure>", self._wrap)
 
+        self.tree = None
+        self.panel = None
+        if task.is_group:
+            self._build_children()
+
         for w in (self, self.thumb, self.title, self.meta, top):
             w.bind("<Button-3>", self._menu)
             w.bind("<Double-Button-1>", lambda e: self.app.play_task(self.task))
@@ -125,6 +205,138 @@ class TaskCard(ctk.CTkFrame):
             self.set_thumb(task.thumb)
         self.refresh()
 
+    # ------------------------------------------------------------------ playlist tablosu
+    def _build_children(self) -> None:
+        f, a, t = self.app.fonts, self.app, self.task
+        self.toggle_btn = ctk.CTkButton(self.btns, text="", width=118, height=28, corner_radius=8, font=f.small,
+                                        fg_color="transparent", hover_color=CARD2, text_color=MUTED,
+                                        command=self._toggle_panel)
+        panel = ctk.CTkFrame(self, fg_color="transparent")
+        panel.grid_columnconfigure(0, weight=1)
+        self.panel = panel
+        n = len(t.children)
+        frame, tree = make_tree(self, panel, f,
+                                [("idx", "#"), ("title", tr("Video")), ("state", tr("Durum")), ("bar", tr("İlerleme")), ("size", tr("Boyut"))],
+                                [(44, False, "center"), (340, True, "w"), (250, False, "w"),
+                                 (110, False, "w"), (90, False, "e")],
+                                height=min(max(n, 2), 8), selectmode="extended")
+        frame.grid(row=0, column=0, sticky="ew")
+        for cid in t.children:
+            c = a.tasks.get(cid)
+            if c:
+                tree.insert("", "end", iid=str(cid), values=(c.entry_index, c.title, "", "", ""))
+        tree.bind("<Double-Button-1>", self._tree_double)
+        tree.bind("<Button-3>", self._tree_menu)
+        if IS_MAC:
+            tree.bind("<Button-2>", self._tree_menu)
+        tree.bind("<<TreeviewSelect>>", lambda e: self._paint_toolbar())
+        self.tree = tree
+
+        bar = ctk.CTkFrame(panel, fg_color="transparent")
+        bar.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        self.tb = {}
+        for key, label in (("pause", tr("Duraklat")), ("resume", tr("▶  Devam et")), ("skip", tr("Atla")),
+                           ("retry", tr("Tekrar dene")), ("front", tr("Öne al")), ("play", tr("Oynat"))):
+            b = ghost(bar, label, lambda k=key: self._child_action(k), f, height=28)
+            b.pack(side="left", padx=(0, 6))
+            self.tb[key] = b
+        self.sel_info = ctk.CTkLabel(bar, text="", font=f.tiny, text_color=MUTED)
+        self.sel_info.pack(side="right")
+
+    def _toggle_panel(self) -> None:
+        self.task.expanded = not self.task.expanded
+        self.refresh()
+
+    def _selected_children(self) -> list[Task]:
+        if self.tree is None:
+            return []
+        return [self.app.tasks[int(i)] for i in self.tree.selection() if int(i) in self.app.tasks]
+
+    def _paint_toolbar(self) -> None:
+        sel = self._selected_children()
+        can = {
+            "pause": any(c.active or c.status == "queued" for c in sel),
+            "resume": any(c.status == "paused" for c in sel),
+            "skip": any(not c.finished for c in sel),
+            "retry": any(c.status in ("error", "cancelled") for c in sel),
+            "front": any(c.waiting for c in sel),
+            "play": any(c.status == "done" for c in sel),
+        }
+        for k, b in self.tb.items():
+            b.configure(state="normal" if can[k] else "disabled")
+        self.sel_info.configure(text=tr("{n} video seçili", n=len(sel)) if sel else tr("Satır seçip işlem yapın (Ctrl/Shift ile çoklu)"))
+
+    def _child_action(self, key: str) -> None:
+        a = self.app
+        sel = self._selected_children()
+        if key == "pause":
+            for c in sel:
+                a.pause_task(c)
+        elif key == "resume":
+            for c in sel:
+                a.resume_task(c)
+        elif key == "skip":
+            for c in sel:
+                a.cancel_task(c)
+        elif key == "retry":
+            for c in sel:
+                a.retry_task(c)
+        elif key == "front":
+            a.move_to_front(self.task, sel)
+        elif key == "play":
+            for c in sel[:1]:
+                a.play_task(c)
+        a.refresh_task(self.task)
+
+    def _tree_double(self, ev) -> None:
+        iid = self.tree.identify_row(ev.y)
+        if iid and int(iid) in self.app.tasks:
+            self.app.play_task(self.app.tasks[int(iid)])
+
+    def _tree_menu(self, ev) -> None:
+        iid = self.tree.identify_row(ev.y)
+        if not iid:
+            return
+        if iid not in self.tree.selection():
+            self.tree.selection_set(iid)
+        sel = self._selected_children()
+        a = self.app
+        m = self._new_menu()
+        if any(c.status == "done" for c in sel):
+            m.add_command(label=tr("Oynat"), command=lambda: a.play_task(sel[0]))
+            m.add_command(label=tr("Klasörde göster"), command=lambda: a.reveal_task(sel[0]))
+            m.add_separator()
+        for key, label in (("pause", tr("Duraklat")), ("resume", tr("Devam et")), ("skip", tr("Atla")),
+                           ("retry", tr("Tekrar dene")), ("front", tr("Öne al"))):
+            if str(self.tb[key].cget("state")) == "normal":
+                m.add_command(label=label, command=lambda k=key: self._child_action(k))
+        m.add_separator()
+        m.add_command(label=tr("Tarayıcıda aç"), command=lambda: webbrowser.open(sel[0].url))
+        self._popup(m, ev)
+
+    def _refresh_children(self) -> None:
+        if self.tree is None:
+            return
+        try:
+            for cid in self.task.children:
+                c = self.app.tasks.get(cid)
+                if c is None or not self.tree.exists(str(cid)):
+                    continue
+                state, bar, tag = child_status_text(c)
+                size = fmt_size(sum(os.path.getsize(p) for p in c.files if os.path.exists(p))) if c.status == "done" \
+                    else fmt_size(c.est_size, approx=True)
+                vals = (c.entry_index, c.title, state, bar, size)
+                if tuple(str(v) for v in self.tree.item(str(cid), "values")) != tuple(str(v) for v in vals):
+                    self.tree.item(str(cid), values=vals, tags=(tag,) if tag else ())
+            order = [str(cid) for cid in self.task.children if self.tree.exists(str(cid))]
+            if list(self.tree.get_children()) != order:
+                for i, iid in enumerate(order):
+                    self.tree.move(iid, "", i)
+            self._paint_toolbar()
+        except tk.TclError:
+            pass
+
+    # ------------------------------------------------------------------ genel
     def _toggle(self) -> None:
         self.task.selected = bool(self.check.get())
         self.app.selection_changed()
@@ -140,44 +352,69 @@ class TaskCard(ctk.CTkFrame):
         self.title.configure(wraplength=max(w - badge - 16, 120))
         self.meta.configure(wraplength=max(w - 4, 120))
 
-    def _menu(self, event) -> None:
-        t, a = self.task, self.app
-        m = tk.Menu(self, tearoff=0, bg=pick(CARD), fg=pick(TEXT), activebackground=pick(ACCENT),
-                    activeforeground="#FFFFFF", bd=0, relief="flat", font=(a.fonts.family, 10))
-        if t.status == "done":
-            m.add_command(label=_t("m_play"), command=lambda: a.play_task(t))
-            m.add_command(label=_t("m_reveal"), command=lambda: a.reveal_task(t))
-            m.add_separator()
-        m.add_command(label=_t("m_open_browser"), command=lambda: webbrowser.open(t.url))
-        m.add_command(label=_t("m_copy_link"), command=lambda: (a.clipboard_clear(), a.clipboard_append(t.url)))
-        m.add_separator()
-        if t.finished:
-            m.add_command(label=_t("m_redownload"), command=lambda: a.retry_task(t))
-        else:
-            m.add_command(label=_t("m_cancel"), command=lambda: a.cancel_task(t))
-        m.add_command(label=_t("m_remove_queue"), command=lambda: a.remove_task(t))
+    def _new_menu(self) -> tk.Menu:
+        return tk.Menu(self, tearoff=0, bg=pick(CARD), fg=pick(TEXT), activebackground=pick(ACCENT),
+                       activeforeground="#FFFFFF", bd=0, relief="flat", font=(self.app.fonts.family, 10))
+
+    @staticmethod
+    def _popup(m: tk.Menu, event) -> None:
         try:
             m.tk_popup(event.x_root, event.y_root)
         finally:
             m.grab_release()
+
+    def _menu(self, event) -> None:
+        t, a = self.task, self.app
+        m = self._new_menu()
+        if t.status == "done" or (t.is_group and any(a.tasks[c].status == "done" for c in t.children if c in a.tasks)):
+            m.add_command(label=tr("Oynat"), command=lambda: a.play_task(t))
+            m.add_command(label=tr("Klasörde göster"), command=lambda: a.reveal_task(t))
+            m.add_separator()
+        if t.active or t.status == "queued":
+            m.add_command(label=tr("Duraklat"), command=lambda: a.pause_task(t))
+        if t.status == "paused" or (t.is_group and a.group_has(t, "paused")):
+            m.add_command(label=tr("Devam et"), command=lambda: a.resume_task(t))
+        m.add_command(label=tr("Tarayıcıda aç"), command=lambda: webbrowser.open(t.url))
+        m.add_command(label=tr("Bağlantıyı kopyala"), command=lambda: (a.clipboard_clear(), a.clipboard_append(t.url)))
+        m.add_separator()
+        if t.finished:
+            m.add_command(label=tr("Tekrar indir") if not t.is_group else tr("Hatalıları tekrar dene"), command=lambda: a.retry_task(t))
+        else:
+            m.add_command(label=tr("İptal et"), command=lambda: a.cancel_task(t))
+        m.add_command(label=tr("Kuyruktan kaldır"), command=lambda: a.remove_task(t))
+        self._popup(m, event)
 
     def _set_buttons(self, kind: str) -> None:
         if kind == self._btn_state:
             return
         self._btn_state = kind
         for w in self.btns.winfo_children():
-            w.destroy()
+            if w is not getattr(self, "toggle_btn", None):
+                w.destroy()
+            else:
+                w.grid_forget()
         f, t, a = self.app.fonts, self.task, self.app
+        rows = []
         if kind == "done":
-            ctk.CTkButton(self.btns, text=_t("b_play"), width=118, height=32, corner_radius=8, font=f.smallb,
-                          fg_color=ACCENT_SOFT, hover_color=CARD3, text_color=ACCENT,
-                          command=lambda: a.play_task(t)).grid(row=0, column=0, pady=3)
-            ghost(self.btns, _t("m_reveal"), lambda: a.reveal_task(t), f, width=118).grid(row=1, column=0, pady=3)
+            rows.append(ctk.CTkButton(self.btns, text=tr("▶  Oynat"), width=118, height=32, corner_radius=8, font=f.smallb,
+                                      fg_color=ACCENT_SOFT, hover_color=CARD3, text_color=ACCENT,
+                                      command=lambda: a.play_task(t)))
+            rows.append(ghost(self.btns, tr("Klasörde göster"), lambda: a.reveal_task(t), f, width=118))
         elif kind == "failed":
-            ghost(self.btns, _t("b_retry"), lambda: a.retry_task(t), f, width=118).grid(row=0, column=0, pady=3)
-            ghost(self.btns, _t("b_remove"), lambda: a.remove_task(t), f, width=118).grid(row=1, column=0, pady=3)
+            rows.append(ghost(self.btns, tr("Tekrar dene"), lambda: a.retry_task(t), f, width=118))
+            rows.append(ghost(self.btns, tr("Kaldır"), lambda: a.remove_task(t), f, width=118))
+        elif kind == "paused":
+            rows.append(ctk.CTkButton(self.btns, text=tr("▶  Devam et"), width=118, height=32, corner_radius=8, font=f.smallb,
+                                      fg_color=ACCENT_SOFT, hover_color=CARD3, text_color=ACCENT,
+                                      command=lambda: a.resume_task(t)))
+            rows.append(ghost(self.btns, tr("İptal"), lambda: a.cancel_task(t), f, width=118))
         else:
-            ghost(self.btns, _t("b_cancel"), lambda: a.cancel_task(t), f, width=118).grid(row=0, column=0, pady=3)
+            rows.append(ghost(self.btns, tr("Duraklat"), lambda: a.pause_task(t), f, width=118))
+            rows.append(ghost(self.btns, tr("İptal"), lambda: a.cancel_task(t), f, width=118))
+        for i, b in enumerate(rows):
+            b.grid(row=i, column=0, pady=3)
+        if t.is_group:
+            self.toggle_btn.grid(row=len(rows), column=0, pady=(3, 0))
 
     def set_thumb(self, img) -> None:
         if img is None:
@@ -186,50 +423,61 @@ class TaskCard(ctk.CTkFrame):
         self.thumb.configure(image=self._img, text="", fg_color="transparent")
 
     def refresh(self) -> None:
-        t = self.task
+        t, a = self.task, self.app
         if bool(self.check.get()) != t.selected:
             self.check.select() if t.selected else self.check.deselect()
         title = t.title or t.url
         if self.title.cget("text") != title:
             self.title.configure(text=title)
         label, color = STATUS_STYLE.get(t.status, ("", MUTED))
-        self.badge.configure(text=f"  {_t(label) if label else ''}  ", text_color=color)
+        self.badge.configure(text=f"  {label}  ", text_color=color)
 
         q = quality_label(t.quality, short=True)
         bits: list[str] = []
-        if t.status == "queued":
-            bits = [_t("st_queued"), q]
-            if t.is_playlist:
-                bits.insert(0, _t("playlist_n", n=t.count))
+        if t.is_group:
+            kids = [a.tasks[c] for c in t.children if c in a.tasks]
+            cnt = lambda *st: sum(1 for c in kids if c.status in st)  # noqa: E731
+            bits = [tr("Playlist · {n} video", n=len(kids)), tr("{n} tamamlandı", n=cnt("done"))]
+            if cnt("downloading", "processing"):
+                bits.append(tr("{n} iniyor", n=cnt("downloading", "processing")))
+            if cnt("queued"):
+                bits.append(tr("{n} sırada", n=cnt("queued")))
+            if cnt("paused"):
+                bits.append(tr("{n} duraklatıldı", n=cnt("paused")))
+            if cnt("error"):
+                bits.append(tr("{n} hatalı", n=cnt("error")))
+            if cnt("cancelled"):
+                bits.append(tr("{n} atlandı", n=cnt("cancelled")))
+            speed = sum(c.speed or 0 for c in kids if c.status == "downloading")
+            if speed:
+                bits.append(f"{fmt_size(speed)}/s")
+            bits.append(q)
+        elif t.status == "queued":
+            bits = [tr("Sırada"), q]
             if t.est_size:
                 bits.append(fmt_size(t.est_size, approx=True))
         elif t.status == "downloading":
-            if t.is_playlist:
-                bits.append(_t("video_i_of_n", i=t.index, n=t.count))
-            bits.append(_t("pct", p=f"{t.progress * 100:.0f}"))
+            bits.append(pct(t.progress))
             if t.speed:
                 bits.append(f"{fmt_size(t.speed)}/s")
             if t.eta is not None:
-                bits.append(_t("eta_left", t=fmt_time(t.eta)))
+                bits.append(tr("{t} kaldı", t=fmt_time(t.eta)))
             bits.append(q)
             if t.connections > 1:
-                bits.append(_t("n_connections", n=t.connections))
+                bits.append(tr("{n} paralel bağlantı", n=t.connections))
         elif t.status == "processing":
-            bits = ([_t("video_i_of_n", i=t.index, n=t.count)] if t.is_playlist else []) + [t.stage or _t("processing_dots")]
+            bits = [t.stage or tr("İşleniyor…")]
+        elif t.status == "paused":
+            bits = [tr("Duraklatıldı · {p}", p=pct(t.progress)), tr("kaldığı yerden devam eder")]
         elif t.status == "done":
             size = sum(os.path.getsize(p) for p in t.files if os.path.exists(p))
-            if t.is_playlist:
-                bits = [_t("n_videos_downloaded", n=len(t.files)), fmt_size(size)]
-                if t.errors:
-                    bits.append(_t("n_videos_failed", n=len(t.errors)))
-            else:
-                bits = [q, fmt_size(size)] + ([os.path.basename(t.files[-1])] if t.files else [])
+            bits = [q, fmt_size(size)] + ([os.path.basename(t.files[-1])] if t.files else [])
         elif t.status == "error":
-            bits = [t.error or _t("unknown_error")]
+            bits = [t.error or tr("Bilinmeyen hata")]
         elif t.status == "cancelled":
-            bits = [_t("download_cancelled")]
-        if t.status in ("queued", "downloading") and t.subtitles:
-            bits.append(_t("with_subs"))
+            bits = [tr("İndirme iptal edildi")]
+        if not t.is_group and t.status in ("queued", "downloading") and t.subtitles:
+            bits.append(tr("Altyazılı"))
         text = "  ·  ".join(b for b in bits if b)
         if self.meta.cget("text") != text:
             self.meta.configure(text=text, text_color=RED if t.status == "error" else MUTED)
@@ -242,11 +490,29 @@ class TaskCard(ctk.CTkFrame):
             self.bar.set(1)
         elif t.status in ("error", "cancelled"):
             self.bar.configure(progress_color=RED if t.status == "error" else MUTED)
+            self.bar.set(t.progress)
         else:
-            self.bar.configure(progress_color=YELLOW if t.status == "processing" else ACCENT)
+            self.bar.configure(progress_color=YELLOW if t.status in ("processing", "paused") else ACCENT)
             self.bar.set(t.progress)
 
-        self._set_buttons("done" if t.status == "done" else "failed" if t.status in ("error", "cancelled") else "active")
+        if t.status == "done":
+            kind = "done"
+        elif t.status in ("error", "cancelled"):
+            kind = "failed"
+        elif t.status == "paused":
+            kind = "paused"
+        else:
+            kind = "active"
+        self._set_buttons(kind)
+
+        if t.is_group:
+            self.toggle_btn.configure(text=(tr("▴  Videoları gizle") if t.expanded else tr("▾  Videolar ({n})", n=len(t.children))))
+            if t.expanded:
+                if not self.panel.winfo_ismapped():
+                    self.panel.grid(row=3, column=1, columnspan=3, sticky="ew", padx=(10, 12), pady=(0, 12))
+                self._refresh_children()
+            elif self.panel.winfo_ismapped():
+                self.panel.grid_forget()
 
 
 # =========================================================================== önizleme paneli
@@ -305,8 +571,7 @@ class Preview(ctk.CTkFrame):
                     res = probe(url, k[1], s, env)
                 except Exception as exc:
                     res = clean_error(exc)
-            # dil değişince önizleme yeniden kurulur; sonucu güncel panele ilet
-            self.app.call_soon(lambda: self.app.preview._probed(k, res))
+            self.app.call_soon(lambda: self._probed(k, res))
 
         threading.Thread(target=run, daemon=True).start()
 
@@ -395,10 +660,10 @@ class Preview(ctk.CTkFrame):
                             tiers |= set(k)
                     else:
                         tiers |= set(DEFAULT_CHOICES)
-            out.append(("best", _t("q_best"), self._size_label("best")))
+            out.append(("best", tr("En yüksek"), self._size_label("best")))
             for t in sorted((t for t in tiers if t >= 144), reverse=True):
                 out.append((str(t), quality_label(str(t), short=True), self._size_label(str(t)) or TIER_NAMES.get(t, "")))
-        out.append(("audio", _t("audio_fmt", f=s.audio_format.upper()), self._size_label("audio") or _t("audio_only")))
+        out.append(("audio", tr("Ses · {fmt}", fmt=s.audio_format.upper()), self._size_label("audio") or tr("sadece ses")))
         return out
 
     def _size_label(self, q: str) -> str:
@@ -492,7 +757,7 @@ class Preview(ctk.CTkFrame):
         box = ctk.CTkFrame(self, fg_color="transparent")
         box.grid(row=0, column=0, sticky="ew", pady=6)
         box.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(box, text=t("probing"),
+        ctk.CTkLabel(box, text=tr("Bağlantı inceleniyor… kaliteler ve dosya boyutları hesaplanıyor"),
                      font=self.f.small, text_color=MUTED, anchor="w").grid(row=0, column=0, sticky="ew")
         bar = ctk.CTkProgressBar(box, mode="indeterminate", height=4, fg_color=TRACK, progress_color=ACCENT)
         bar.grid(row=1, column=0, sticky="ew", pady=(8, 0))
@@ -504,7 +769,7 @@ class Preview(ctk.CTkFrame):
         box.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(box, text="⚠  " + msg, font=self.f.small, text_color=RED, anchor="w", justify="left",
                      wraplength=760).grid(row=0, column=0, sticky="ew")
-        ghost(box, t("b_retry"), self._retry, self.f, width=100).grid(row=0, column=1, padx=(10, 0))
+        ghost(box, tr("Tekrar dene"), self._retry, self.f, width=100).grid(row=0, column=1, padx=(10, 0))
 
     def _retry(self) -> None:
         for u in self.urls:
@@ -525,7 +790,7 @@ class Preview(ctk.CTkFrame):
         ctk.CTkLabel(box, text=m.title, font=f.big, text_color=TEXT, anchor="w", justify="left",
                      wraplength=560).grid(row=0, column=1, sticky="ew")
         if m.kind == "playlist":
-            meta = [t("playlist_n", n=len(m.entries)), m.uploader, fmt_time(m.duration)]
+            meta = [tr("Playlist · {n} video", n=len(m.entries)), m.uploader, fmt_time(m.duration)]
         else:
             meta = [m.uploader, fmt_time(m.duration), m.formats.max_res]
         ctk.CTkLabel(box, text="  ·  ".join(x for x in meta if x), font=f.small, text_color=MUTED,
@@ -533,11 +798,10 @@ class Preview(ctk.CTkFrame):
 
         url = self.urls[0]
         if link_kind(url) == "mixed":
-            only, whole = t("only_this_video"), t("whole_playlist")
-            seg = ctk.CTkSegmentedButton(box, values=[only, whole], font=f.small,
+            seg = ctk.CTkSegmentedButton(box, values=[tr("Sadece bu video"), tr("Tüm oynatma listesi")], font=f.small,
                                          selected_color=ACCENT, selected_hover_color=ACCENT_H,
-                                         command=lambda v: self.toggle_playlist_mode(url, v == only))
-            seg.set(only if self.mode_for.get(url, True) else whole)
+                                         command=lambda v: self.toggle_playlist_mode(url, v == tr("Sadece bu video")))
+            seg.set(tr("Sadece bu video") if self.mode_for.get(url, True) else tr("Tüm oynatma listesi"))
             seg.grid(row=2, column=1, sticky="w", pady=(8, 0))
         elif m.kind == "video":
             ctk.CTkLabel(box, text=self._subs_info(m), font=f.tiny, text_color=MUTED, anchor="w",
@@ -547,34 +811,34 @@ class Preview(ctk.CTkFrame):
     def _subs_info(self, m: Media) -> str:
         want = [x.strip() for x in self.app.settings.sub_langs.split(",") if x.strip()]
         if not m.subs and not m.auto_subs:
-            return t("no_subs")
+            return tr("Altyazı yok")
         parts = []
         for lang in want:
             if lang == "all":
-                parts.append(t("n_langs", n=len(m.subs)))
+                parts.append(tr("{n} dil", n=len(m.subs)))
             elif lang in m.subs:
                 parts.append(f"{lang} ✓")
             elif lang in m.auto_subs or any(a.startswith(lang + "-") for a in m.auto_subs):
-                parts.append(t("auto_suffix", l=lang))
+                parts.append(tr("{lang} (otomatik)", lang=lang))
             else:
                 parts.append(f"{lang} ✗")
-        extra = t("total_n_subs", n=len(m.subs)) if m.subs else ""
-        return t("subs_prefix") + ", ".join(parts) + extra
+        extra = tr("  ·  toplam {n} altyazı", n=len(m.subs)) if m.subs else ""
+        return tr("Altyazı: ") + ", ".join(parts) + extra
 
     def _multi_header(self, ready, loading, errors) -> ctk.CTkFrame:
         box = ctk.CTkFrame(self, fg_color="transparent")
-        bits = [t("n_links", n=len(self.urls))]
+        bits = [tr("{n} bağlantı", n=len(self.urls))]
         if loading:
-            bits.append(t("n_probing", n=loading))
+            bits.append(tr("{n} inceleniyor…", n=loading))
         if errors:
-            bits.append(t("n_errors", n=errors))
+            bits.append(tr("{n} hatalı", n=errors))
         ctk.CTkLabel(box, text="  ·  ".join(bits), font=self.f.h, text_color=TEXT, anchor="w").pack(side="left")
         return box
 
     def _chips(self) -> ctk.CTkFrame:
         f = self.f
         box = ctk.CTkFrame(self, fg_color="transparent")
-        ctk.CTkLabel(box, text=t("quality"), font=f.smallb, text_color=MUTED, anchor="w").grid(row=0, column=0, sticky="nw", pady=(10, 0), padx=(0, 12))
+        ctk.CTkLabel(box, text=tr("Kalite"), font=f.smallb, text_color=MUTED, anchor="w").grid(row=0, column=0, sticky="nw", pady=(10, 0), padx=(0, 12))
         wrap = ctk.CTkFrame(box, fg_color="transparent")
         wrap.grid(row=0, column=1, sticky="w")
         self.chips = {}
@@ -588,7 +852,7 @@ class Preview(ctk.CTkFrame):
             self.chips[key] = b
         self._paint_chips()
         if self.quality is None:
-            ctk.CTkLabel(box, text=t("pick_quality_hint"), font=f.tiny, text_color=YELLOW,
+            ctk.CTkLabel(box, text=tr("İndirmek için bir kalite seçin"), font=f.tiny, text_color=YELLOW,
                          anchor="w").grid(row=1, column=1, sticky="w")
         return box
 
@@ -608,40 +872,9 @@ class Preview(ctk.CTkFrame):
             self.refresh_numbers()
 
     # --- tablolar -----------------------------------------------------------
-    def _style_tree(self) -> str:
-        style = ttk.Style(self)
-        try:
-            style.theme_use("clam")
-        except tk.TclError:
-            pass
-        scale = ctk.ScalingTracker.get_widget_scaling(self)
-        name = "Satsuma.Treeview"
-        bg, fg, sel = pick(CARD2), pick(TEXT), pick(ACCENT_SOFT)
-        style.configure(name, background=bg, fieldbackground=bg, foreground=fg, borderwidth=0,
-                        rowheight=int(26 * scale), font=(self.f.family, 10))
-        style.configure(name + ".Heading", background=pick(CARD3), foreground=pick(MUTED), relief="flat",
-                        font=(self.f.family, 9, "bold"), borderwidth=0)
-        style.map(name, background=[("selected", sel)], foreground=[("selected", fg)])
-        style.map(name + ".Heading", background=[("active", pick(CARD3))])
-        style.layout(name, [("Treeview.treearea", {"sticky": "nswe"})])
-        return name
-
     def _make_tree(self, parent, columns, widths, height=7) -> ttk.Treeview:
-        name = self._style_tree()
-        frame = ctk.CTkFrame(parent, fg_color=CARD2, corner_radius=10)
+        frame, tree = make_tree(self, parent, self.f, columns, widths, height=height)
         frame.grid(row=1, column=0, sticky="nsew")
-        frame.grid_columnconfigure(0, weight=1)
-        tree = ttk.Treeview(frame, columns=[c for c, _ in columns], show="headings", height=height,
-                            style=name, selectmode="browse")
-        for (cid, head), (w, stretch, anchor) in zip(columns, widths):
-            tree.heading(cid, text=head, anchor=anchor)
-            tree.column(cid, width=w, stretch=stretch, anchor=anchor)
-        tree.grid(row=0, column=0, sticky="nsew", padx=6, pady=6)
-        sb = ctk.CTkScrollbar(frame, command=tree.yview, button_color=CARD3, button_hover_color=MUTED)
-        sb.grid(row=0, column=1, sticky="ns", pady=6)
-        tree.configure(yscrollcommand=sb.set)
-        tree.tag_configure("off", foreground=pick(MUTED))
-        tree.tag_configure("err", foreground=pick(RED))
         self.tree = tree
         return tree
 
@@ -651,12 +884,12 @@ class Preview(ctk.CTkFrame):
         box.grid_columnconfigure(0, weight=1)
         bar = ctk.CTkFrame(box, fg_color="transparent")
         bar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
-        ghost(bar, t("select_all"), lambda: self._select_all(m, True), f, height=28).pack(side="left")
-        ghost(bar, t("select_none"), lambda: self._select_all(m, False), f, height=28).pack(side="left", padx=6)
-        ghost(bar, t("invert"), lambda: self._invert(m), f, height=28).pack(side="left")
+        ghost(bar, tr("Tümünü seç"), lambda: self._select_all(m, True), f, height=28).pack(side="left")
+        ghost(bar, tr("Hiçbiri"), lambda: self._select_all(m, False), f, height=28).pack(side="left", padx=6)
+        ghost(bar, tr("Tersine çevir"), lambda: self._invert(m), f, height=28).pack(side="left")
         self.sel_label = ctk.CTkLabel(bar, text="", font=f.small, text_color=MUTED)
         self.sel_label.pack(side="right")
-        tree = self._make_tree(box, [("sel", "✓"), ("idx", "#"), ("title", t("col_title")), ("dur", t("col_dur")), ("size", t("col_size"))],
+        tree = self._make_tree(box, [("sel", "✓"), ("idx", "#"), ("title", tr("Başlık")), ("dur", tr("Süre")), ("size", tr("Boyut"))],
                                [(36, False, "center"), (44, False, "center"), (420, True, "w"),
                                 (70, False, "e"), (100, False, "e")])
         for e in m.entries:
@@ -670,7 +903,7 @@ class Preview(ctk.CTkFrame):
     def _entry_values(self, e: Entry):
         q = self.quality or "best"
         if e.state == "error":
-            size = t("unavailable")
+            size = tr("kullanılamıyor")
         elif e.formats:
             size = fmt_size(e.formats.size_for(q), approx=True) or "?"
         else:
@@ -712,7 +945,7 @@ class Preview(ctk.CTkFrame):
     def _multi_table(self) -> ctk.CTkFrame:
         box = ctk.CTkFrame(self, fg_color="transparent")
         box.grid_columnconfigure(0, weight=1)
-        tree = self._make_tree(box, [("sel", "✓"), ("title", t("col_title")), ("type", t("col_type")), ("dur", t("col_dur")), ("size", t("col_size"))],
+        tree = self._make_tree(box, [("sel", "✓"), ("title", tr("Başlık")), ("type", tr("Tür")), ("dur", tr("Süre")), ("size", tr("Boyut"))],
                                [(36, False, "center"), (420, True, "w"), (130, False, "w"),
                                 (70, False, "e"), (100, False, "e")], height=min(max(len(self.urls), 3), 7))
         self.multi_sel = getattr(self, "multi_sel", {})
@@ -728,13 +961,13 @@ class Preview(ctk.CTkFrame):
         on = self.multi_sel.get(url, True)
         q = self.quality or "best"
         if m is None:
-            return ("…", url, t("probing_short"), "", ""), "off"
+            return ("…", url, tr("İnceleniyor…"), "", ""), "off"
         if isinstance(m, str):
-            return ("✗", url, t("error_word"), "", m[:40]), "err"
+            return ("✗", url, tr("Hata"), "", m[:40]), "err"
         if m.kind == "playlist":
-            kind, size = t("playlist_short", n=len(m.entries)), "—"
+            kind, size = tr("Playlist · {n}", n=len(m.entries)), "—"
         else:
-            kind, size = t("video_word"), fmt_size(m.formats.size_for(q), approx=True) or "?"
+            kind, size = tr("Video"), fmt_size(m.formats.size_for(q), approx=True) or "?"
         return ("☑" if on else "☐", m.title, kind, fmt_time(m.duration), size), "" if on else "off"
 
     def _multi_click(self, ev):
@@ -759,8 +992,8 @@ class Preview(ctk.CTkFrame):
                             self.tree.item(str(e.index), values=vals, tags=(tag,) if tag else ())
                         sel = sum(1 for e in m.entries if e.selected)
                         done = sum(1 for e in m.entries if e.state != "pending")
-                        calc = "" if done == len(m.entries) else t("sizes_calc", d=done, n=len(m.entries))
-                        self.sel_label.configure(text=t("n_of_m_selected", s=sel, n=len(m.entries), calc=calc))
+                        calc = "" if done == len(m.entries) else tr("  ·  boyutlar hesaplanıyor {done}/{total}", done=done, total=len(m.entries))
+                        self.sel_label.configure(text=tr("{sel}/{total} video seçili{calc}", sel=sel, total=len(m.entries), calc=calc))
                 else:
                     for i, u in enumerate(self.urls):
                         vals, tag = self._multi_values(u)
@@ -782,13 +1015,13 @@ class Preview(ctk.CTkFrame):
         f = self.f
         box = ctk.CTkFrame(self, fg_color="transparent")
         box.grid_columnconfigure(1, weight=1)
-        self.sub_sw = ctk.CTkSwitch(box, text=t("also_subs"), font=f.small, text_color=TEXT,
+        self.sub_sw = ctk.CTkSwitch(box, text=tr("Altyazıları da indir"), font=f.small, text_color=TEXT,
                                     progress_color=ACCENT, command=lambda: setattr(self, "subs", bool(self.sub_sw.get())))
         if self.subs:
             self.sub_sw.select()
         self.sub_sw.grid(row=0, column=0, sticky="w")
-        ghost(box, t("cancel"), self.app.clear_input, f, width=90, height=38).grid(row=0, column=2, padx=(0, 8))
-        self.add_btn = primary(box, t("add_to_queue"), self.app.add_from_preview, f, width=260)
+        ghost(box, tr("Vazgeç"), self.app.clear_input, f, width=90, height=38).grid(row=0, column=2, padx=(0, 8))
+        self.add_btn = primary(box, tr("Kuyruğa ekle"), self.app.add_from_preview, f, width=260)
         self.add_btn.grid(row=0, column=3)
         self._paint_add()
         return box
@@ -799,14 +1032,14 @@ class Preview(ctk.CTkFrame):
             return
         jobs = self.collect(dry=True)
         if self.quality is None:
-            b.configure(text=t("pick_quality_btn"), state="disabled")
+            b.configure(text=tr("Önce kalite seçin"), state="disabled")
         elif not jobs:
-            b.configure(text=t("no_selected_video"), state="disabled")
+            b.configure(text=tr("Seçili video yok"), state="disabled")
         else:
             total, partial = self.total_size(self.quality)
             n = sum(j["count"] for j in jobs)
             size = f"  ·  {fmt_size(total, approx=True)}{'+' if partial else ''}" if total else ""
-            text = t("add_n_videos", n=n, size=size) if n > 1 else t("add_video", size=size)
+            text = tr("{n} videoyu kuyruğa ekle{size}", n=n, size=size) if n > 1 else tr("Videoyu kuyruğa ekle{size}", size=size)
             b.configure(text=text, state="normal")
 
     def collect(self, dry: bool = False) -> list[dict]:
@@ -830,7 +1063,7 @@ class Preview(ctk.CTkFrame):
                 items = None if len(sel) == len(usable) and len(usable) == len(m.entries) else ",".join(str(e.index) for e in sel)
                 size = sum(e.formats.size_for(self.quality) for e in sel if e.formats)
                 jobs.append(dict(url=u, noplaylist=False, is_playlist=True, items=items, count=len(sel),
-                                 title=m.title, thumb=m.thumb, size=size))
+                                 title=m.title, thumb=m.thumb, size=size, entries=sel))
         return jobs
 
 
@@ -896,127 +1129,165 @@ class SettingsPage(ctk.CTkScrollableFrame):
     def build(self) -> None:
         f, s = self.f, self.s
 
-        sec = self.section(t("sec_language"), t("lang_hint"))
-        r = self.row(sec, t("language"))
-        names = list(LANGUAGES.values())
-        self.seg(r, names, LANGUAGES[get_lang()],
-                 lambda v: self.app.after(10, lambda: self.app.change_language(
-                     next(k for k, n in LANGUAGES.items() if n == v))))
-
-        sec = self.section(t("sec_resolution"), t("sec_resolution_hint"))
+        sec = self.section(tr("Çözünürlük"), tr("Bağlantı yapıştırıldığında hangi kalitenin seçili geleceği. "
+                                              "Video o kalitede yoksa mevcut olan en yakın alt kalite seçilir."))
         self.mode = ctk.StringVar(value=s.quality_mode)
-        for val, text in (("ask", t("mode_ask")),
-                          ("best", t("mode_best")),
-                          ("default", t("mode_default"))):
+        for val, text in (("ask", tr("Her indirmede sor (hiçbiri seçili gelmesin)")),
+                          ("best", tr("Her zaman en yüksek çözünürlük")),
+                          ("default", tr("Varsayılan çözünürlük"))):
             ctk.CTkRadioButton(sec, text=text, variable=self.mode, value=val, font=f.body, text_color=TEXT,
                                fg_color=ACCENT, hover_color=ACCENT_H, radiobutton_width=18, radiobutton_height=18,
                                command=self._mode).pack(anchor="w", pady=4)
-        r = self.row(sec, t("default_res"))
+        r = self.row(sec, tr("Varsayılan çözünürlük"))
         self.def_q = self.seg(r, [f"{q}p" for q in DEFAULT_CHOICES], f"{s.default_quality}p",
                               lambda v: self.changed(default_quality=v.rstrip("p")))
         self._mode(save=False)
 
-        sec = self.section(t("sec_download"))
+        sec = self.section(tr("İndirme"))
         r = ctk.CTkFrame(sec, fg_color="transparent")
         r.pack(fill="x", pady=5)
-        ctk.CTkLabel(r, text=t("folder"), font=f.body, text_color=TEXT).pack(side="left", padx=(0, 12))
+        ctk.CTkLabel(r, text=tr("Klasör"), font=f.body, text_color=TEXT).pack(side="left", padx=(0, 12))
         self.dir = ctk.CTkEntry(r, height=34, font=f.small, fg_color=CARD2, border_color=BORDER, text_color=TEXT)
         self.dir.insert(0, s.download_dir)
         self.dir.pack(side="left", fill="x", expand=True)
         self.dir.bind("<Return>", lambda e: self._dir_commit())
         self.dir.bind("<FocusOut>", lambda e: self._dir_commit())
-        ghost(r, t("change"), self._browse, f, width=90, height=34).pack(side="left", padx=(8, 0))
-        r = self.row(sec, t("video_format"), t("video_format_hint"))
+        ghost(r, tr("Değiştir…"), self._browse, f, width=90, height=34).pack(side="left", padx=(8, 0))
+        r = self.row(sec, tr("Video biçimi"), tr("mp4 her yerde oynar; mkv tüm kodekleri olduğu gibi saklar"))
         self.seg(r, ["mp4", "mkv"], s.container, lambda v: self.changed(container=v))
-        r = self.row(sec, t("audio_format"), t("audio_format_hint"))
+        r = self.row(sec, tr("Ses biçimi"), tr("“Ses” kalitesi seçildiğinde"))
         self.seg(r, ["mp3", "m4a", "opus"], s.audio_format, lambda v: self.changed(audio_format=v))
-        self.switch(sec, t("parallel"), s.parallel, "parallel", t("parallel_hint"))
-        r = self.row(sec, t("connections"), t("connections_hint"))
+        self.switch(sec, tr("Parçalı indirme"), s.parallel, "parallel",
+                    tr("Dosyayı parçalara bölüp aynı anda birden fazla bağlantıyla indirir, sonra birleştirir"))
+        r = self.row(sec, tr("Bağlantı sayısı"), tr("Parça başına eşzamanlı bağlantı"))
         self.seg(r, ["4", "8", "16"], str(s.connections), lambda v: self.changed(connections=int(v)))
-        r = self.row(sec, t("concurrent"))
+        r = self.row(sec, tr("Aynı anda indirilecek video"))
         self.seg(r, ["1", "2", "3", "4"], str(s.concurrent), lambda v: self.changed(concurrent=int(v)))
-        self.switch(sec, t("numbering"), s.playlist_numbering, "playlist_numbering", t("numbering_hint"))
-        r = self.row(sec, t("mixed_link"), t("mixed_link_hint"))
-        pl = {t("pl_ask"): "ask", t("pl_video"): "video", t("pl_playlist"): "playlist"}
+        self.switch(sec, tr("Playlist videolarını numaralandır"), s.playlist_numbering, "playlist_numbering",
+                    tr("001 - Başlık.mp4 (playlist kendi adıyla bir klasöre iner)"))
+        r = self.row(sec, tr("Hem video hem liste içeren bağlantı"), tr("watch?v=…&list=… biçimindeki bağlantılar"))
+        pl = {tr("Sor"): "ask", tr("Sadece video"): "video", tr("Tüm liste"): "playlist"}
         self.seg(r, list(pl), {v: k for k, v in pl.items()}[s.playlist_link], lambda v: self.changed(playlist_link=pl[v]))
 
-        sec = self.section(t("sec_subs"), t("sec_subs_hint"))
-        self.switch(sec, t("subs_default"), s.subtitles, "subtitles")
-        r = self.row(sec, t("langs"))
+        sec = self.section(tr("Altyazı"), tr("Dil kodlarını virgülle ayırın: tr,en,de — tüm diller için: all"))
+        self.switch(sec, tr("Altyazıları varsayılan olarak indir"), s.subtitles, "subtitles")
+        r = self.row(sec, tr("Diller"))
         self.langs = ctk.CTkEntry(r, width=200, height=32, font=f.small, fg_color=CARD2, border_color=BORDER, text_color=TEXT)
         self.langs.insert(0, s.sub_langs)
         self.langs.pack(side="right")
         self.langs.bind("<Return>", lambda e: self._langs_commit())
         self.langs.bind("<FocusOut>", lambda e: self._langs_commit())
-        self.switch(sec, t("auto_subs"), s.auto_subs, "auto_subs")
-        self.switch(sec, t("embed_subs"), s.embed_subs, "embed_subs", t("embed_subs_hint"))
+        self.switch(sec, tr("Otomatik oluşturulan altyazıları da kullan"), s.auto_subs, "auto_subs")
+        self.switch(sec, tr("Altyazıyı videoya göm"), s.embed_subs, "embed_subs", tr("Kapalıysa video yanında ayrı .srt dosyası olur"))
 
-        sec = self.section(t("sec_window"))
-        r = self.row(sec, t("theme"))
-        th = {t("th_dark"): "dark", t("th_light"): "light", t("th_system"): "system"}
+        sec = self.section(tr("Pencere ve görünüm"))
+        r = self.row(sec, "Dil  ·  Language" if LANG == "tr" else "Language  ·  Dil", tr("Değişiklik yeniden başlatınca uygulanır"))
+        lg = {tr("Otomatik"): "auto", **{name: code for code, name in LANGUAGES.items()}}
+        self.seg(r, list(lg), {v: k for k, v in lg.items()}.get(s.language, tr("Otomatik")),
+                 lambda v: self._language(lg[v]))
+        r = self.row(sec, tr("Tema"))
+        th = {tr("Koyu"): "dark", tr("Açık"): "light", tr("Sistem"): "system"}
         self.seg(r, list(th), {v: k for k, v in th.items()}[s.theme], lambda v: self.changed(theme=th[v]))
-        tray_note = "" if not IS_MAC else t("mac_unsupported")
-        r = self.row(sec, t("close_btn"), tray_note)
-        ca = {t("close_quit"): "quit", t("close_tray"): "tray"}
+        tray_note = "" if not IS_MAC else tr("macOS'ta desteklenmez")
+        r = self.row(sec, tr("Kapat (✕) düğmesi"), tray_note)
+        ca = {tr("Uygulamadan çık"): "quit", tr("Tepsiye küçült"): "tray"}
         sb = self.seg(r, list(ca), {v: k for k, v in ca.items()}[s.close_action], lambda v: self.changed(close_action=ca[v]))
         if IS_MAC:
             sb.configure(state="disabled")
-        sw = self.switch(sec, t("min_to_tray"), s.minimize_to_tray, "minimize_to_tray", t("min_to_tray_hint"))
+        sw = self.switch(sec, tr("Simge durumuna küçültünce sistem tepsisine gönder"), s.minimize_to_tray, "minimize_to_tray",
+                         tr("İndirmeler arka planda sürer; tepsideki mandalinaya tıklayınca geri gelir"))
         if IS_MAC:
             sw.configure(state="disabled")
-        self.switch(sec, t("notify"), s.notify, "notify")
+        self.switch(sec, tr("İndirme bitince bildirim göster"), s.notify, "notify")
 
-        sec = self.section(t("sec_shortcuts"), t("sec_shortcuts_hint_win") if IS_WIN else t("sec_shortcuts_hint"))
+        sec = self.section(tr("Kısayollar"), tr("Masaüstüne ve Başlat menüsüne Satsuma kısayolu") if IS_WIN
+                           else tr("Masaüstüne ve uygulamalar menüsüne Satsuma kısayolu"))
         r = ctk.CTkFrame(sec, fg_color="transparent")
         r.pack(fill="x", pady=4)
         self.sc_label = ctk.CTkLabel(r, text="", font=f.small, text_color=MUTED, anchor="w")
         self.sc_label.pack(side="left")
-        ghost(r, t("sc_remove"), self._sc_remove, f, height=34).pack(side="right")
-        primary(r, t("sc_create"), self._sc_create, f, height=34).pack(side="right", padx=8)
+        ghost(r, tr("Kısayolları kaldır"), self._sc_remove, f, height=34).pack(side="right")
+        primary(r, tr("Kısayol oluştur"), self._sc_create, f, height=34).pack(side="right", padx=8)
         self._sc_status()
 
-        sec = self.section(t("sec_advanced"), t("sec_advanced_hint"))
-        r = self.row(sec, t("cookies_from"))
+        sec = self.section(tr("Gelişmiş"), tr("Yaş kısıtlı videolar veya “bot olmadığınızı doğrulayın” hatası için "
+                                            "tarayıcıdaki YouTube oturumunu kullanabilirsiniz"))
+        r = self.row(sec, tr("Çerezleri şu tarayıcıdan al"))
         cb = ctk.CTkOptionMenu(r, values=["none", "chrome", "firefox", "edge", "brave", "opera", "vivaldi", "safari"],
                                width=140, font=f.small, fg_color=CARD2, button_color=CARD3, button_hover_color=BORDER,
                                text_color=TEXT, dropdown_font=f.small, command=lambda v: self.changed(cookies_browser=v))
         cb.set(s.cookies_browser)
         cb.pack(side="right")
-        r = self.row(sec, t("update_ytdlp"), t("update_ytdlp_hint"))
-        self.upd = ghost(r, t("update"), self._update, f, width=110, height=34)
+        r = self.row(sec, tr("yt-dlp motorunu güncelle"), tr("YouTube değişiklik yaptığında indirmeler bozulursa"))
+        self.upd = ghost(r, tr("Güncelle"), self._update, f, width=110, height=34)
         self.upd.pack(side="right")
         if FROZEN:
-            self.upd.configure(state="disabled", text=t("comes_with_install"))
+            self.upd.configure(state="disabled", text=tr("Kurulumla gelir"))
+        r = self.row(sec, tr("Günlük dosyasını aç"), tr("Sorun olursa bu dosyayı paylaşın") + f"  ·  {LOG_FILE}")
+        ghost(r, tr("Günlük dosyasını aç"), self._open_log, f, height=34).pack(side="right")
 
-        sec = self.section(t("sec_about"))
+        sec = self.section(tr("Hakkında"))
         r = ctk.CTkFrame(sec, fg_color="transparent")
         r.pack(fill="x")
-        self._logo = ctk.CTkImage(light_image=make_logo(128), dark_image=make_logo(128), size=(56, 56))
-        ctk.CTkLabel(r, image=self._logo, text="").pack(side="left", padx=(0, 14))
+        self._logo = ctk.CTkImage(light_image=make_logo(128), dark_image=make_logo(128), size=(64, 64))
+        ctk.CTkLabel(r, image=self._logo, text="").pack(side="left", padx=(0, 16), anchor="n")
         info = ctk.CTkFrame(r, fg_color="transparent")
         info.pack(side="left", fill="x", expand=True)
-        ctk.CTkLabel(info, text=f"{APP_FULL_NAME}", font=f.h, text_color=TEXT, anchor="w").pack(fill="x")
+        ctk.CTkLabel(info, text=f"{APP_FULL_NAME}  v{__version__}", font=f.h, text_color=TEXT, anchor="w").pack(fill="x")
+        author = ctk.CTkFrame(info, fg_color="transparent")
+        author.pack(fill="x", pady=(2, 0))
+        ctk.CTkLabel(author, text=tr("Geliştirici: {author}  ·  ", author=AUTHOR), font=f.small, text_color=MUTED).pack(side="left")
+        link = ctk.CTkLabel(author, text=REPO_URL.replace("https://", ""), font=f.smallb, text_color=ACCENT, cursor="hand2")
+        link.pack(side="left")
+        link.bind("<Button-1>", lambda e: webbrowser.open(REPO_URL))
         env = self.app.env
         lines = [
-            t("version_line", v=__version__, y=yt_dlp.version.__version__),
-            t("ffmpeg_line", x="✓ " + env.ffmpeg if env.ffmpeg else t("not_found")),
-            t("js_line", x=", ".join(env.js_runtimes) if env.js_runtimes else t("js_not_found")),
-            t("settings_line", x=CONFIG_DIR),
+            f"yt-dlp {yt_dlp.version.__version__}   ·   "
+            f"FFmpeg {'✓' if env.ffmpeg else '✗'}   ·   "
+            "JavaScript: " + (', '.join(env.js_runtimes) if env.js_runtimes else tr('✗ (Deno önerilir)')),
+            tr("Ayarlar: {path}", path=CONFIG_DIR),
         ]
-        ctk.CTkLabel(info, text="\n".join(lines), font=f.tiny, text_color=MUTED, anchor="w", justify="left").pack(fill="x", pady=(2, 0))
-        for label, url in ((t("github"), REPO_URL), (t("releases"), RELEASES_URL)):
-            link = ctk.CTkLabel(info, text=f"{label}:  {url}", font=f.tiny, text_color=ACCENT, anchor="w",
-                                height=18, cursor="hand2")
-            link.pack(fill="x")
-            link.bind("<Button-1>", lambda e, u=url: webbrowser.open(u))
-        btns = ctk.CTkFrame(r, fg_color="transparent")
-        btns.pack(side="right")
-        ghost(btns, "GitHub", lambda: webbrowser.open(REPO_URL), f, height=32).pack(pady=2, fill="x")
-        ghost(btns, t("releases"), lambda: webbrowser.open(RELEASES_URL), f, height=32).pack(pady=2, fill="x")
-        ghost(btns, t("changelog"), self._changelog, f, height=32).pack(pady=2, fill="x")
-        ghost(btns, t("reset_defaults"), self._reset, f, height=32).pack(pady=2, fill="x")
+        ctk.CTkLabel(info, text="\n".join(lines), font=f.tiny, text_color=MUTED, anchor="w", justify="left").pack(fill="x", pady=(6, 0))
+        self.upd_status = ctk.CTkLabel(info, text="", font=f.small, text_color=MUTED, anchor="w")
+        self.upd_status.pack(fill="x", pady=(6, 0))
+
+        row = ctk.CTkFrame(sec, fg_color="transparent")
+        row.pack(fill="x", pady=(12, 0))
+        primary(row, tr("GitHub'da aç"), lambda: webbrowser.open(REPO_URL), f, height=34).pack(side="left")
+        self.chk_btn = ghost(row, tr("Güncellemeleri denetle"), self._check_updates, f, height=34)
+        self.chk_btn.pack(side="left", padx=8)
+        ghost(row, tr("Sorun bildir"), lambda: webbrowser.open(ISSUES_URL), f, height=34).pack(side="left")
+        ghost(row, tr("Sürüm notları"), self._changelog, f, height=34).pack(side="left", padx=8)
+        ghost(row, tr("Varsayılanlara dön"), self._reset, f, height=34).pack(side="right")
+        self.switch(sec, tr("Açılışta güncellemeleri denetle"), self.s.check_updates, "check_updates",
+                    tr("Günde en fazla bir kez GitHub'daki son sürüme bakar"))
+
+    def _check_updates(self) -> None:
+        self.chk_btn.configure(state="disabled", text=tr("Denetleniyor…"))
+        self.app.check_updates(manual=True, done=self._check_done)
+
+    def _check_done(self, result, error) -> None:
+        try:
+            self.chk_btn.configure(state="normal", text=tr("Güncellemeleri denetle"))
+            if error:
+                self.upd_status.configure(text=tr("Denetlenemedi: internet bağlantısını kontrol edin"), text_color=RED)
+            elif result:
+                self.upd_status.configure(text=tr("Yeni sürüm var: v{v} — üstteki bildirimden indirebilirsiniz", v=result["version"]),
+                                          text_color=ACCENT)
+            else:
+                self.upd_status.configure(text=tr("✓ En güncel sürümü kullanıyorsunuz (v{v})", v=__version__), text_color=GREEN)
+        except tk.TclError:
+            pass
 
     # ------------------------------------------------------------------ olaylar
+    def _language(self, code: str) -> None:
+        self.changed(language=code)
+        new = code if code != "auto" else detect_language_for_auto()
+        if new != LANG and messagebox.askyesno(APP_NAME, tr("Dil değişikliği için Satsuma yeniden başlatılsın mı?")
+                                               + ("\n\nRestart Satsuma to switch the language?" if LANG == "tr" else ""),
+                                               parent=self.app):
+            self.app.restart_app()
+
     def _mode(self, save=True) -> None:
         self.def_q.configure(state="normal" if self.mode.get() == "default" else "disabled")
         if save:
@@ -1040,23 +1311,23 @@ class SettingsPage(ctk.CTkScrollableFrame):
             self.changed(sub_langs=v)
 
     def _sc_status(self) -> None:
-        self.sc_label.configure(text=t("sc_exists") if shortcuts.installed() else t("sc_none"))
+        self.sc_label.configure(text=tr("✓ Kısayollar mevcut") if shortcuts.installed() else tr("Henüz kısayol yok"))
 
     def _sc_create(self) -> None:
         try:
             made = shortcuts.install()
-            self.app.toast(t("sc_created") if made else t("sc_failed"))
+            self.app.toast(tr("Kısayol oluşturuldu") if made else tr("Kısayol oluşturulamadı"))
         except Exception as exc:
-            messagebox.showerror(APP_NAME, t("sc_failed_msg", e=exc), parent=self.app)
+            messagebox.showerror(APP_NAME, tr("Kısayol oluşturulamadı:\n{err}", err=exc), parent=self.app)
         self._sc_status()
 
     def _sc_remove(self) -> None:
         shortcuts.uninstall()
-        self.app.toast(t("sc_removed"))
+        self.app.toast(tr("Kısayollar kaldırıldı"))
         self._sc_status()
 
     def _update(self) -> None:
-        self.upd.configure(state="disabled", text=t("updating"))
+        self.upd.configure(state="disabled", text=tr("Güncelleniyor…"))
 
         def run():
             try:
@@ -1064,7 +1335,7 @@ class SettingsPage(ctk.CTkScrollableFrame):
                 r = subprocess.run([sys.executable, "-m", "pip", "install", "-U", "yt-dlp[default]"],
                                    capture_output=True, text=True, timeout=300, creationflags=flags)
                 ok = r.returncode == 0
-                msg = t("updated_msg") if ok \
+                msg = tr("yt-dlp güncellendi. Değişikliğin geçerli olması için Satsuma'yı yeniden başlatın.") if ok \
                     else (r.stderr or r.stdout)[-400:]
             except Exception as exc:
                 ok, msg = False, str(exc)
@@ -1074,20 +1345,21 @@ class SettingsPage(ctk.CTkScrollableFrame):
 
     def _update_done(self, ok: bool, msg: str) -> None:
         try:
-            self.upd.configure(state="normal", text=t("update"))
+            self.upd.configure(state="normal", text=tr("Güncelle"))
         except tk.TclError:
             pass
         (messagebox.showinfo if ok else messagebox.showerror)(APP_NAME, msg, parent=self.app)
 
+    def _open_log(self) -> None:
+        if not LOG_FILE.exists():
+            log_event("Günlük oluşturuldu")
+        open_path(str(LOG_FILE))
+
     def _changelog(self) -> None:
-        p = APP_ROOT / "CHANGELOG.md"
-        if p.exists():
-            open_path(str(p))
-        else:
-            messagebox.showinfo(APP_NAME, f"{APP_FULL_NAME} {__version__}", parent=self.app)
+        webbrowser.open(RELEASES_URL)
 
     def _reset(self) -> None:
-        if not messagebox.askyesno(APP_NAME, t("reset_confirm"), parent=self.app):
+        if not messagebox.askyesno(APP_NAME, tr("Tüm ayarlar varsayılana dönsün mü?"), parent=self.app):
             return
         self.app.reset_settings()
 
@@ -1095,14 +1367,8 @@ class SettingsPage(ctk.CTkScrollableFrame):
 # =========================================================================== ana pencere
 class App(ctk.CTk):
     def __init__(self) -> None:
-        if IS_WIN:
-            try:
-                import ctypes
-                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
-            except Exception:
-                pass
+        winshell.set_process_app_id(APP_ID)  # pencere oluşmadan önce: görev çubuğu kimliği
         self.settings = Settings.load()
-        set_lang(self.settings.language)
         ctk.set_appearance_mode(self.settings.theme)
         try:
             super().__init__(className="Satsuma")
@@ -1128,15 +1394,7 @@ class App(ctk.CTk):
         self.minsize(880, 640)
         self.configure(fg_color=BG)
         self._set_icon()
-        self._set_taskbar_identity()
-        self._build_ui()
 
-        self.protocol("WM_DELETE_WINDOW", self.on_close)
-        self.bind("<Unmap>", self._on_unmap)
-        self.after(120, self._poll)
-
-    def _build_ui(self) -> None:
-        """Tüm arayüzü kurar (dil değişince yeniden çağrılır)."""
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(2, weight=1)
         self._build_header()
@@ -1155,6 +1413,14 @@ class App(ctk.CTk):
         self._build_footer()
         self._build_toast()
 
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.bind("<Unmap>", self._on_unmap)
+        self.after(120, self._poll)
+        self.after(4000, self.check_updates)
+        if IS_WIN:
+            self.after(250, self._apply_taskbar_identity)
+            threading.Thread(target=shortcuts.fix_app_ids, daemon=True).start()
+
     # ------------------------------------------------------------------ simge
     def _set_icon(self) -> None:
         try:
@@ -1169,19 +1435,18 @@ class App(ctk.CTk):
             except Exception:
                 pass
 
-    def _set_taskbar_identity(self) -> None:
-        """Windows: görev çubuğuna sabitlenince Python değil Satsuma simgesi ve kısayolu kullanılsın."""
-        if not IS_WIN:
-            return
+    def _apply_taskbar_identity(self) -> None:
+        """Görev çubuğuna sabitlenince pythonw.exe değil Satsuma (mandalina) sabitlensin."""
         try:
-            from .winprops import set_window
-            self.update_idletasks()
-            hwnd = int(self.wm_frame(), 16)
-            ico = save_assets(ASSETS_DIR)["ico"]
-            set_window(hwnd, APP_ID, shortcuts.relaunch_command(), f"{ico},0", APP_FULL_NAME)
-        except Exception as exc:
-            print("Görev çubuğu kimliği ayarlanamadı:", exc, file=sys.stderr)
-        threading.Thread(target=shortcuts.ensure_ids, daemon=True).start()
+            exe, args, _ = shortcuts.launcher()
+            cmd = " ".join(f'"{x}"' for x in [exe, *args])
+            if exe.lower().endswith("satsuma.exe"):
+                icon = f"{exe},0"
+            else:
+                icon = f"{save_assets(ASSETS_DIR)['ico']},0"
+            winshell.set_window_identity(winshell.toplevel_hwnd(self), APP_ID, cmd, icon, APP_NAME)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------ yapı
     def _build_header(self) -> None:
@@ -1192,32 +1457,35 @@ class App(ctk.CTk):
         self._logo_img = ctk.CTkImage(light_image=make_logo(128), dark_image=make_logo(128), size=(46, 46))
         ctk.CTkLabel(head, image=self._logo_img, text="").grid(row=0, column=0, rowspan=2, padx=(0, 12))
         ctk.CTkLabel(head, text=APP_NAME, font=f.title, text_color=TEXT, anchor="w").grid(row=0, column=1, sticky="sw")
-        ctk.CTkLabel(head, text=t("subtitle", v=__version__), font=f.small, text_color=MUTED,
+        ctk.CTkLabel(head, text=f"YouTube Downloader  ·  v{__version__}", font=f.small, text_color=MUTED,
                      anchor="w").grid(row=1, column=1, sticky="nw")
         col = 2
-        ghost(head, t("open_folder"), self.open_download_dir, f, width=104, height=36).grid(row=0, column=col, rowspan=2, padx=4)
+        ghost(head, tr("Klasörü aç"), self.open_download_dir, f, width=104, height=36).grid(row=0, column=col, rowspan=2, padx=4)
         col += 1
         if not IS_MAC:
-            ghost(head, t("to_tray"), self.hide_to_tray, f, width=118, height=36).grid(row=0, column=col, rowspan=2, padx=4)
+            ghost(head, tr("Tepsiye küçült"), self.hide_to_tray, f, width=118, height=36).grid(row=0, column=col, rowspan=2, padx=4)
             col += 1
-        self.settings_btn = ghost(head, t("settings"), self.toggle_settings, f, width=110, height=36)
+        self.settings_btn = ghost(head, tr("⚙  Ayarlar"), self.toggle_settings, f, width=110, height=36)
         self.settings_btn.grid(row=0, column=col, rowspan=2, padx=(4, 0))
 
     def _build_banner(self) -> None:
+        # bildirim alanı: güncelleme duyurusu ve eksik bileşen uyarısı alt alta
+        self.notices = ctk.CTkFrame(self, fg_color="transparent", height=1)  # boşken yer kaplamasın
+        self.notices.grid(row=1, column=0, sticky="ew", padx=26)
         msgs = []
         if not self.env.ffmpeg:
-            msgs.append(t("banner_ffmpeg"))
+            msgs.append(tr("FFmpeg bulunamadı: 720p üstü, MP3 ve altyazı gömme çalışmaz. Kurulum: pip install imageio-ffmpeg"))
         if not self.env.js_runtimes:
-            msgs.append(t("banner_deno"))
-        self.banner = ctk.CTkFrame(self, fg_color=("#FEF3C7", "#2A2210"), corner_radius=10)
+            msgs.append(tr("Deno bulunamadı: YouTube'da bazı kaliteler eksik görünebilir. Kurulum programını yeniden çalıştırın ya da deno.com"))
+        self.banner = ctk.CTkFrame(self.notices, fg_color=("#FEF3C7", "#2A2210"), corner_radius=10)
         if not msgs:
             return
-        self.banner.grid(row=1, column=0, sticky="ew", padx=26, pady=(0, 10))
+        self.banner.pack(fill="x", pady=(0, 10))
         self.banner.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(self.banner, text="\n".join("⚠  " + m for m in msgs), font=self.fonts.small, text_color=YELLOW,
                      anchor="w", justify="left", wraplength=900).grid(row=0, column=0, sticky="ew", padx=14, pady=10)
         ctk.CTkButton(self.banner, text="✕", width=28, height=28, fg_color="transparent", hover_color=CARD3,
-                      text_color=YELLOW, command=self.banner.grid_remove).grid(row=0, column=1, padx=8)
+                      text_color=YELLOW, command=self.banner.pack_forget).grid(row=0, column=1, padx=8)
 
     def _build_input(self) -> None:
         f = self.fonts
@@ -1233,14 +1501,14 @@ class App(ctk.CTk):
                                    corner_radius=10, text_color=MUTED, wrap="none")
         self.urls.grid(row=0, column=0, sticky="ew")
         self._ph = True
-        self.urls.insert("1.0", t("placeholder"))
+        self.urls.insert("1.0", PLACEHOLDER)
         self.urls.bind("<FocusIn>", self._ph_clear)
         self.urls.bind("<FocusOut>", self._ph_restore)
         for seq in ("<Control-Return>", "<Command-Return>"):
             self.urls.bind(seq, lambda e: (self.add_from_preview(), "break")[1])
         side = ctk.CTkFrame(top, fg_color="transparent")
         side.grid(row=0, column=1, sticky="ns", padx=(10, 0))
-        primary(side, t("paste"), self.paste, f, width=110, height=62).pack(fill="both", expand=True)
+        primary(side, tr("Yapıştır"), self.paste, f, width=110, height=62).pack(fill="both", expand=True)
 
         self.preview = Preview(card, self)
         self.preview.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 16))
@@ -1254,15 +1522,15 @@ class App(ctk.CTk):
         self.all_check = ctk.CTkCheckBox(head, text="", width=22, checkbox_width=18, checkbox_height=18, corner_radius=5,
                                          fg_color=ACCENT, hover_color=ACCENT_H, border_color=CARD3, command=self._select_all)
         self.all_check.grid(row=0, column=0, padx=(12, 10))
-        ctk.CTkLabel(head, text=t("queue_title"), font=f.h, text_color=TEXT).grid(row=0, column=1, sticky="w")
+        ctk.CTkLabel(head, text=tr("İndirme kuyruğu"), font=f.h, text_color=TEXT).grid(row=0, column=1, sticky="w")
         self.stats = ctk.CTkLabel(head, text="", font=f.small, text_color=MUTED)
         self.stats.grid(row=0, column=2, sticky="w", padx=12)
         self.selbar = ctk.CTkFrame(head, fg_color="transparent")
         self.sel_count = ctk.CTkLabel(self.selbar, text="", font=f.smallb, text_color=ACCENT)
         self.sel_count.pack(side="left", padx=(0, 10))
-        ghost(self.selbar, t("remove_selected"), self.remove_selected, f, height=30).pack(side="left")
-        ghost(self.selbar, t("stop_selected"), self.cancel_selected, f, height=30).pack(side="left", padx=6)
-        ghost(self.selbar, t("clear_selection"), lambda: self._select_all(False), f, height=30).pack(side="left")
+        ghost(self.selbar, tr("Seçilenleri kaldır"), self.remove_selected, f, height=30).pack(side="left")
+        ghost(self.selbar, tr("Seçilenleri durdur"), self.cancel_selected, f, height=30).pack(side="left", padx=6)
+        ghost(self.selbar, tr("Seçimi temizle"), lambda: self._select_all(False), f, height=30).pack(side="left")
 
         self.list = ctk.CTkScrollableFrame(self.main_page, fg_color="transparent", corner_radius=0)
         self.list.grid(row=2, column=0, sticky="nsew", padx=18)
@@ -1270,8 +1538,8 @@ class App(ctk.CTk):
         self.empty = ctk.CTkFrame(self.list, fg_color="transparent")
         self._empty_logo = ctk.CTkImage(light_image=make_logo(128, arrow=False), dark_image=make_logo(128, arrow=False), size=(64, 64))
         ctk.CTkLabel(self.empty, image=self._empty_logo, text="").pack(pady=(44, 8))
-        ctk.CTkLabel(self.empty, text=t("queue_empty"), font=f.h, text_color=TEXT).pack()
-        ctk.CTkLabel(self.empty, text=t("queue_empty_hint"),
+        ctk.CTkLabel(self.empty, text=tr("Kuyruk boş"), font=f.h, text_color=TEXT).pack()
+        ctk.CTkLabel(self.empty, text=tr("Yukarıya bir bağlantı yapıştırın; kaliteyi ve boyutu görüp kuyruğa ekleyin."),
                      font=f.small, text_color=MUTED).pack(pady=(4, 0))
         self.empty.grid(row=0, column=0, sticky="ew")
 
@@ -1283,12 +1551,55 @@ class App(ctk.CTk):
         self.total_bar = ctk.CTkProgressBar(foot, height=4, fg_color=TRACK, progress_color=ACCENT)
         self.total_bar.set(0)
         self.total_bar.grid(row=0, column=0, sticky="ew", padx=(2, 16))
-        ghost(foot, t("clear_finished"), self.clear_finished, f).grid(row=0, column=1, padx=(0, 8))
-        ghost(foot, t("stop_all"), self.cancel_all, f).grid(row=0, column=2)
+        ghost(foot, tr("Tamamlananları temizle"), self.clear_finished, f).grid(row=0, column=1, padx=(0, 8))
+        ghost(foot, tr("Tümünü durdur"), self.cancel_all, f).grid(row=0, column=2)
 
     def _build_toast(self) -> None:
         self.toast_lbl = ctk.CTkLabel(self, text="", font=self.fonts.smallb, fg_color=("#1F1B16", "#F4EFE9"),
                                       text_color=("#FFFFFF", "#16130F"), corner_radius=10, height=36)
+
+    # ------------------------------------------------------------------ güncellemeler
+    def check_updates(self, manual: bool = False, done=None) -> None:
+        if not manual:
+            if not self.settings.check_updates or time.time() - self.settings.last_update_check < 20 * 3600:
+                return
+
+        def run():
+            try:
+                res, err = updates.check(), None
+            except Exception as exc:
+                res, err = None, exc
+            self.call_soon(lambda: self._updates_result(res, err, done))
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _updates_result(self, res, err, done) -> None:
+        if err is None:
+            self.settings.last_update_check = time.time()
+            self.settings.save()
+        if res:
+            self.show_update(res)
+        if done:
+            done(res, err)
+
+    def show_update(self, res: dict) -> None:
+        f = self.fonts
+        bar = getattr(self, "update_bar", None)
+        if bar is not None:
+            bar.destroy()
+        bar = ctk.CTkFrame(self.notices, fg_color=ACCENT_SOFT, corner_radius=10)
+        bar.pack(fill="x", pady=(0, 10), before=self.banner if self.banner.winfo_manager() else None)
+        bar.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(bar, text=tr("🍊  Yeni sürüm yayında: Satsuma v{new}  (kullandığınız: v{cur})", new=res["version"], cur=__version__),
+                     font=f.bodyb, text_color=ACCENT, anchor="w").grid(row=0, column=0, sticky="ew", padx=14, pady=10)
+        url = res.get("setup_url") or res["url"]
+        primary(bar, tr("İndir"), lambda: webbrowser.open(url), f, width=90, height=32).grid(row=0, column=1, padx=4)
+        ghost(bar, tr("Neler yeni?"), lambda: webbrowser.open(res["url"]), f, height=32).grid(row=0, column=2, padx=4)
+        ctk.CTkButton(bar, text="✕", width=28, height=28, fg_color="transparent", hover_color=CARD3, text_color=ACCENT,
+                      command=bar.destroy).grid(row=0, column=3, padx=(4, 8))
+        self.update_bar = bar
+        if self.hidden and self.tray:
+            self.tray.notify(tr("Satsuma v{v} yayında.", v=res["version"]), APP_NAME)
 
     def toast(self, text: str, ms: int = 1800) -> None:
         self.toast_lbl.configure(text=f"   {text}   ")
@@ -1308,7 +1619,7 @@ class App(ctk.CTk):
     def _ph_restore(self, _e=None) -> None:
         if not self.urls.get("1.0", "end").strip():
             self.urls.delete("1.0", "end")
-            self.urls.insert("1.0", t("placeholder"))
+            self.urls.insert("1.0", PLACEHOLDER)
             self.urls.configure(text_color=MUTED)
             self._ph = True
 
@@ -1321,7 +1632,7 @@ class App(ctk.CTk):
         except Exception:
             text = ""
         if not extract_urls(text):
-            self.toast(t("no_link_in_clipboard"))
+            self.toast(tr("Panoda bağlantı yok"))
             return
         self._ph_clear()
         current = self.urls.get("1.0", "end").strip()
@@ -1360,36 +1671,66 @@ class App(ctk.CTk):
         pass
 
     # ------------------------------------------------------------------ kuyruk
+    def _new_task(self, **kw) -> Task:
+        t = Task(id=self._next_id, **kw)
+        self._next_id += 1
+        self.tasks[t.id] = t
+        return t
+
     def add_from_preview(self) -> None:
         p = self.preview
         jobs = p.collect()
         if not jobs:
             if p.urls and p.quality is None:
-                self.toast(t("choose_quality_first"))
+                self.toast(tr("Önce bir kalite seçin"))
             return
         for j in jobs:
-            task = Task(id=self._next_id, url=j["url"], quality=p.quality, subtitles=p.subs, noplaylist=j["noplaylist"],
-                     is_playlist=j["is_playlist"], playlist_items=j["items"], count=j["count"], title=j["title"],
-                     thumb=j["thumb"], est_size=j["size"] or 0)
-            self._next_id += 1
-            self.tasks[task.id] = task
-            self.order.append(task.id)
-            self.cards[task.id] = TaskCard(self.list, self, task)
+            if j["is_playlist"]:
+                g = self._new_task(url=j["url"], quality=p.quality, subtitles=p.subs, is_group=True, is_playlist=True,
+                                   title=j["title"], thumb=j["thumb"], est_size=j["size"] or 0,
+                                   count=len(j["entries"]))
+                folder = sanitize_filename(j["title"] or "Playlist", restricted=False).strip() or "Playlist"
+                folder = folder.replace("%", "%%")[:120]
+                for e in j["entries"]:
+                    c = self._new_task(url=e.url, quality=p.quality, subtitles=p.subs, parent=g.id, folder=folder,
+                                       entry_index=e.index, title=e.title, duration=e.duration,
+                                       est_size=e.formats.size_for(p.quality) if e.formats else 0)
+                    g.children.append(c.id)
+                t = g
+            else:
+                t = self._new_task(url=j["url"], quality=p.quality, subtitles=p.subs, title=j["title"],
+                                   thumb=j["thumb"], est_size=j["size"] or 0)
+            self.order.append(t.id)
+            self.cards[t.id] = TaskCard(self.list, self, t)
         self._regrid()
-        self.toast(t("added_n", n=len(jobs)) if len(jobs) > 1 else t("added_one"))
+        self.toast(tr("{n} öğe kuyruğa eklendi", n=len(jobs)) if len(jobs) > 1 else tr("Kuyruğa eklendi"))
         self.clear_input()
 
     def _start(self, t: Task) -> None:
-        t.status, t.progress, t.files, t.errors, t.error = "downloading", 0.0, [], [], ""
-        t.index, t.speed, t.eta, t.stage, t.notified = (1 if t.is_playlist else 0), None, None, "", False
+        resume = t.status == "queued" and t.progress > 0 and t.pause_requested
+        t.status, t.files, t.errors, t.error = "downloading", [], [], ""
+        if not resume:
+            t.progress = 0.0
+        t.speed, t.eta, t.stage, t.notified, t.pause_requested = None, None, "", False, False
         t.cancel_event = threading.Event()
-        self.cards[t.id].refresh()
+        self.refresh_task(t)
         s = copy.deepcopy(self.settings)
         threading.Thread(target=worker_download, args=(t, s, self.env, self.events.put), daemon=True).start()
 
     def call_soon(self, fn) -> None:
         """Başka iş parçacığından arayüz işlemi istemek için (thread-safe)."""
         self.calls.put(fn)
+
+    def refresh_task(self, t: Task) -> None:
+        """Görevin (ya da alt görevse ait olduğu playlist'in) kartını günceller."""
+        top = self.tasks.get(t.parent) if t.parent else t
+        if top is None:
+            return
+        if top.is_group:
+            self._update_group(top)
+        card = self.cards.get(top.id)
+        if card is not None:
+            card.refresh()
 
     def _poll(self) -> None:
         if self._closing:
@@ -1404,7 +1745,7 @@ class App(ctk.CTk):
                     fn()
                 except Exception as exc:
                     print("UI çağrısı başarısız:", exc, file=sys.stderr)
-            dirty: set[int] = set()
+            dirty: dict[int, Task] = {}
             while True:
                 try:
                     tid, kind, data = self.events.get_nowait()
@@ -1417,10 +1758,11 @@ class App(ctk.CTk):
                     self._handle(t, kind, data)
                 except Exception as exc:
                     print("Olay işlenemedi:", kind, exc, file=sys.stderr)
-                dirty.add(tid)
-            for tid in dirty:
-                if tid in self.cards:
-                    self.cards[tid].refresh()
+                top = self.tasks.get(t.parent) if t.parent else t
+                if top is not None:
+                    dirty[top.id] = top
+            for top in dirty.values():
+                self.refresh_task(top)
             self._check_input()
             self.preview.tick()
             self._schedule()
@@ -1435,7 +1777,6 @@ class App(ctk.CTk):
                 t.status = "downloading"
                 t.progress = data["progress"]
                 t.speed, t.eta = data["speed"], data["eta"]
-                t.index, t.count = data["index"], data["count"]
                 t.connections = data.get("connections") or 0
                 if data.get("title") and not t.title:
                     t.title = data["title"]
@@ -1446,49 +1787,100 @@ class App(ctk.CTk):
             if data not in t.files:
                 t.files.append(data)
         elif kind == "cancelled":
-            t.status, t.speed, t.eta = "cancelled", None, None
+            t.speed, t.eta = None, None
+            t.status = "paused" if t.pause_requested else "cancelled"
         elif kind == "finished":
             t.errors = data["errors"]
             if t.files:
                 t.status, t.progress = "done", 1.0
-                self._notify_done(t)
+                if not t.parent:
+                    self._notify_done(t)
             else:
                 t.status = "error"
-                t.error = t.errors[-1] if t.errors else _t("download_failed")
+                t.error = t.errors[-1] if t.errors else tr("İndirilemedi.")
+
+    def _update_group(self, g: Task) -> None:
+        kids = [self.tasks[c] for c in g.children if c in self.tasks]
+        if not kids:
+            return
+        st = {c.status for c in kids}
+        before = g.status
+        if st & {"downloading"}:
+            g.status = "downloading"
+        elif st & {"processing"}:
+            g.status = "processing"
+        elif "queued" in st:
+            g.status = "queued"
+        elif "paused" in st:
+            g.status = "paused"
+        elif "done" in st:
+            g.status = "done"
+        elif st == {"cancelled"}:
+            g.status = "cancelled"
+        else:
+            g.status = "error"
+        counted = [c for c in kids if c.status != "cancelled"] or kids
+        g.progress = sum(1.0 if c.status == "done" else c.progress for c in counted) / len(counted)
+        g.files = [f for c in kids for f in c.files]
+        g.speed = sum(c.speed or 0 for c in kids if c.status == "downloading") or None
+        if g.status == "done" and before != "done":
+            self._notify_done(g)
+
+    def group_has(self, g: Task, status: str) -> bool:
+        return any(self.tasks[c].status == status for c in g.children if c in self.tasks)
 
     def _notify_done(self, t: Task) -> None:
         if t.notified or not self.settings.notify:
             return
         t.notified = True
-        name = t.title or _t("download_word")
+        name = t.title or tr("İndirme")
+        what = tr("{name} playlist'i indirildi.", name=name) if t.is_group else tr("{name} indirildi.", name=name)
         if self.hidden and self.tray and self.tray.ok:
-            self.tray.notify(_t("downloaded_notify", name=name), APP_NAME)
-        elif not any(x.active for x in self.tasks.values() if x is not t):
+            self.tray.notify(what, APP_NAME)
+        elif not any(x.active for x in self.tasks.values() if x is not t and not x.is_group):
             self.bell()
 
-    def _schedule(self) -> None:
-        active = sum(1 for t in self.tasks.values() if t.active)
+    def _runnable(self):
+        """Kuyruk sırasına göre indirilebilir (grup olmayan) görevler."""
         for tid in self.order:
-            if active >= self.settings.concurrent:
-                break
-            t = self.tasks[tid]
+            t = self.tasks.get(tid)
+            if t is None:
+                continue
+            if t.is_group:
+                for cid in t.children:
+                    c = self.tasks.get(cid)
+                    if c is not None:
+                        yield c
+            else:
+                yield t
+
+    def _schedule(self) -> None:
+        active = sum(1 for t in self.tasks.values() if t.active and not t.is_group)
+        if active >= self.settings.concurrent:
+            return
+        for t in self._runnable():
             if t.status == "queued":
                 self._start(t)
                 active += 1
+                if active >= self.settings.concurrent:
+                    break
 
     def _update_stats(self) -> None:
-        ts = list(self.tasks.values())
+        ts = [t for t in self.tasks.values() if not t.is_group]
         c = {k: sum(1 for t in ts if t.status in v) for k, v in {
-            "active": ("downloading", "processing"), "queued": ("queued",), "done": ("done",), "error": ("error",)}.items()}
+            "active": ("downloading", "processing"), "queued": ("queued",), "paused": ("paused",),
+            "done": ("done",), "error": ("error",)}.items()}
         parts = []
         if c["active"]:
-            parts.append(_t("stats_active", n=c["active"]))
+            parts.append(tr("{n} indiriliyor", n=c["active"]))
         if c["queued"]:
-            parts.append(_t("stats_queued", n=c["queued"]))
+            parts.append(tr("{n} sırada", n=c["queued"]))
+        if c["paused"]:
+            parts.append(tr("{n} duraklatıldı", n=c["paused"]))
         if c["done"]:
-            parts.append(_t("stats_done", n=c["done"]))
+            parts.append(tr("{n} tamamlandı", n=c["done"]))
         if c["error"]:
-            parts.append(_t("stats_error", n=c["error"]))
+            parts.append(tr("{n} hatalı", n=c["error"]))
         text = "  ·  ".join(parts)
         if text != self.stats.cget("text"):
             self.stats.configure(text=text)
@@ -1497,9 +1889,8 @@ class App(ctk.CTk):
             avg = sum(t.progress for t in running) / len(running)
             self.total_bar.configure(progress_color=ACCENT)
             self.total_bar.set(avg)
-            pct = _t("pct", p=f"{avg * 100:.0f}")
-            title = f"{pct} — {APP_FULL_NAME}"
-            tray_title = _t("tray_title_progress", app=APP_NAME, p=f"{avg * 100:.0f}", n=len(running))
+            title = f"{pct(avg)} — {APP_FULL_NAME}"
+            tray_title = tr("{app} — {p} ({n} indirme)", app=APP_NAME, p=pct(avg), n=len(running))
         else:
             self.total_bar.configure(progress_color=GREEN if c["done"] else ACCENT)
             self.total_bar.set(1 if c["done"] else 0)
@@ -1519,59 +1910,105 @@ class App(ctk.CTk):
         self.selection_changed()
 
     # ------------------------------------------------------------------ seçim
+    def _top_tasks(self) -> list[Task]:
+        return [self.tasks[i] for i in self.order if i in self.tasks]
+
     def selection_changed(self) -> None:
-        n = sum(1 for t in self.tasks.values() if t.selected)
+        tops = self._top_tasks()
+        n = sum(1 for t in tops if t.selected)
         if n:
-            self.sel_count.configure(text=_t("n_selected", n=n))
+            self.sel_count.configure(text=tr("{n} seçili", n=n))
             self.selbar.grid(row=0, column=3, sticky="e")
             self.stats.grid_remove()
         else:
             self.selbar.grid_remove()
             self.stats.grid()
-        all_sel = bool(self.tasks) and n == len(self.tasks)
+        all_sel = bool(tops) and n == len(tops)
         if bool(self.all_check.get()) != all_sel:
             self.all_check.select() if all_sel else self.all_check.deselect()
 
     def _select_all(self, value: bool | None = None) -> None:
         if value is None:
             value = bool(self.all_check.get())
-        for t in self.tasks.values():
+        for t in self._top_tasks():
             t.selected = value
             self.cards[t.id].refresh()
         self.selection_changed()
 
     def remove_selected(self) -> None:
-        for t in [t for t in self.tasks.values() if t.selected]:
+        for t in [t for t in self._top_tasks() if t.selected]:
             self.remove_task(t, regrid=False)
         self._regrid()
 
     def cancel_selected(self) -> None:
-        for t in self.tasks.values():
+        for t in self._top_tasks():
             if t.selected and not t.finished:
                 self.cancel_task(t)
 
     # ------------------------------------------------------------------ görev eylemleri
+    def _kids(self, t: Task) -> list[Task]:
+        return [self.tasks[c] for c in t.children if c in self.tasks] if t.is_group else [t]
+
+    def pause_task(self, t: Task) -> None:
+        for c in self._kids(t):
+            if c.active:
+                c.pause_requested = True
+                c.cancel_event.set()
+                c.status, c.stage = "processing", tr("Duraklatılıyor…")
+            elif c.status == "queued":
+                c.status = "paused"
+        self.refresh_task(t)
+
+    def resume_task(self, t: Task) -> None:
+        for c in self._kids(t):
+            if c.status == "paused":
+                c.status = "queued"
+                c.pause_requested = c.progress > 0
+                c.cancel_event = threading.Event()
+        self.refresh_task(t)
+
     def cancel_task(self, t: Task) -> None:
-        t.cancel_event.set()
-        if t.active:
-            t.status, t.stage = "processing", _t("stopping")
-        elif not t.finished:
-            t.status = "cancelled"
-        self.cards[t.id].refresh()
+        for c in self._kids(t):
+            c.pause_requested = False
+            c.cancel_event.set()
+            if c.active:
+                c.status, c.stage = "processing", tr("Durduruluyor…")
+            elif not c.finished:
+                c.status = "cancelled"
+        self.refresh_task(t)
 
     def cancel_all(self) -> None:
-        for t in self.tasks.values():
+        for t in self._top_tasks():
             if not t.finished:
                 self.cancel_task(t)
 
     def retry_task(self, t: Task) -> None:
-        if t.active:
+        for c in self._kids(t):
+            if c.status in ("error", "cancelled") or (not t.is_group and c.status == "done"):
+                c.status, c.error, c.progress, c.pause_requested = "queued", "", 0.0, False
+                c.cancel_event = threading.Event()
+        self.refresh_task(t)
+
+    def move_to_front(self, g: Task, kids: list[Task]) -> None:
+        ids = [c.id for c in kids if c.waiting]
+        if not ids:
             return
-        t.status, t.error, t.progress = "queued", "", 0.0
-        t.cancel_event = threading.Event()
-        self.cards[t.id].refresh()
+        g.children = ids + [c for c in g.children if c not in ids]
+        for c in kids:
+            if c.status == "paused":
+                self.resume_task(c)
+        if g.id in self.order:  # playlist'in kendisini de kuyrukta öne al
+            self.order.remove(g.id)
+            self.order.insert(0, g.id)
+            self._regrid()
+        self.refresh_task(g)
 
     def remove_task(self, t: Task, regrid: bool = True) -> None:
+        for c in self._kids(t):
+            c.pause_requested = False
+            c.cancel_event.set()
+            if c is not t:
+                self.tasks.pop(c.id, None)
         t.cancel_event.set()
         self.tasks.pop(t.id, None)
         if t.id in self.order:
@@ -1583,19 +2020,20 @@ class App(ctk.CTk):
             self._regrid()
 
     def clear_finished(self) -> None:
-        for t in [t for t in self.tasks.values() if t.status in ("done", "cancelled")]:
+        for t in [t for t in self._top_tasks() if t.status in ("done", "cancelled")]:
             self.remove_task(t, regrid=False)
         self._regrid()
 
     def play_task(self, t: Task) -> None:
         files = [p for p in t.files if os.path.exists(p)]
-        if t.status != "done" or not files:
+        if not files:
             return
         if len(files) == 1:
             open_path(files[0])
             return
         folder = os.path.dirname(files[0])
-        m3u = os.path.join(folder, f"{(t.title or 'playlist')[:80]}.m3u".replace("/", "_").replace("\\", "_"))
+        name = "".join(ch for ch in (t.title or "playlist")[:80] if ch not in '\\/:*?"<>|')
+        m3u = os.path.join(folder, f"{name}.m3u")
         try:
             with open(m3u, "w", encoding="utf-8") as fh:
                 fh.write("#EXTM3U\n")
@@ -1607,7 +2045,7 @@ class App(ctk.CTk):
 
     def reveal_task(self, t: Task) -> None:
         files = [p for p in t.files if os.path.exists(p)]
-        if t.is_playlist and files:
+        if t.is_group and files:
             open_path(os.path.dirname(files[0]))
         elif files:
             open_path(files[-1], select=True)
@@ -1624,13 +2062,13 @@ class App(ctk.CTk):
         if self.settings_page is not None and self.settings_page.winfo_ismapped():
             self.settings_page.grid_remove()
             self.main_page.grid()
-            self.settings_btn.configure(text=t("settings"))
+            self.settings_btn.configure(text=tr("⚙  Ayarlar"))
         else:
             if self.settings_page is None:
                 self.settings_page = SettingsPage(self.body, self)
             self.main_page.grid_remove()
             self.settings_page.grid(row=0, column=0, sticky="nsew", padx=18, pady=(0, 14))
-            self.settings_btn.configure(text=t("back"))
+            self.settings_btn.configure(text=tr("←  Geri"))
 
     def settings_changed(self, changes: dict) -> None:
         self.settings.save()
@@ -1642,69 +2080,19 @@ class App(ctk.CTk):
         if {"quality_mode", "default_quality", "audio_format", "container", "sub_langs"} & set(changes):
             self.preview.quality = None
             self.preview.render()
-        self.toast(t("saved"), 1100)
-
-    def change_language(self, lang: str) -> None:
-        if lang == get_lang():
-            return
-        self.settings.language = lang
-        self.settings.save()
-        set_lang(lang)
-        self._rebuild_ui()
-        self.toast(t("saved"), 1100)
-
-    def _rebuild_ui(self) -> None:
-        """Dil değişikliğinden sonra arayüzü yeniden kurar; kuyruk, indirmeler ve önizleme korunur."""
-        text = self.input_text()
-        old = self.preview
-        old.token += 1  # eski paneldeki playlist boyut işçilerini durdur
-        state = dict(urls=old.urls, mode_for=old.mode_for, cache=old.cache, quality=old.quality,
-                     subs=old.subs, multi_sel=getattr(old, "multi_sel", {}))
-        if self._toast_job:
-            self.after_cancel(self._toast_job)
-            self._toast_job = None
-        for w in list(self.winfo_children()):
-            try:
-                w.destroy()
-            except tk.TclError:
-                pass
-        self.cards = {}
-        self._build_ui()
-        for tid in self.order:
-            self.cards[tid] = TaskCard(self.list, self, self.tasks[tid])
-        self._regrid()
-
-        if text.strip():
-            self._ph_clear()
-            self.urls.insert("1.0", text.rstrip("\n"))
-        self._last_text = self.input_text()
-        p = self.preview
-        p.mode_for, p.cache, p.subs, p.multi_sel = state["mode_for"], state["cache"], state["subs"], state["multi_sel"]
-        p.urls, p.quality = state["urls"], state["quality"]
-        if p.urls:
-            p.render()
-            if len(p.urls) == 1:
-                m = p.cache.get(p.key(p.urls[0]))
-                if isinstance(m, Media) and m.kind == "playlist":
-                    p._start_entry_details(m)
-
-        if self.tray is not None and not self.hidden:  # tepsi menüsü yeni dille kurulsun
-            self.tray.stop()
-            self.tray = None
-        self._update_stats()
-        self.toggle_settings()
+        self.toast(tr("Kaydedildi ✓"), 1100)
 
     def reset_settings(self) -> None:
-        theme, lang = self.settings.theme, self.settings.language
-        self.settings = Settings(theme=theme, language=lang)
+        theme = self.settings.theme
+        self.settings = Settings(theme=theme)
         self.settings.save()
         if self.settings_page is not None:
             self.settings_page.destroy()
             self.settings_page = None
-        self.settings_btn.configure(text=t("settings"))
+        self.settings_btn.configure(text=tr("⚙  Ayarlar"))
         self.main_page.grid()
         self.toggle_settings()
-        self.toast(t("settings_reset"))
+        self.toast(tr("Ayarlar sıfırlandı"))
 
     # ------------------------------------------------------------------ tepsi / pencere
     def _ensure_tray(self) -> bool:
@@ -1719,7 +2107,7 @@ class App(ctk.CTk):
     def hide_to_tray(self) -> None:
         if not self._ensure_tray():
             self.iconify()
-            self.toast(t("tray_unavailable"))
+            self.toast(tr("Sistem tepsisi bu sistemde kullanılamıyor"))
             return
         self.tray.show()
         self.update_idletasks()
@@ -1727,13 +2115,13 @@ class App(ctk.CTk):
         if not self.tray.docked():  # simge görünmüyorsa pencereyi kaybetmeyelim
             self.tray.hide()
             self.iconify()
-            self.toast(t("tray_not_found"))
+            self.toast(tr("Sistem tepsisi bulunamadı; pencere küçültüldü"))
             return
         self.hidden = True
         self.withdraw()
         if not getattr(self, "_tray_hint", False):
             self._tray_hint = True
-            self.tray.notify(t("tray_hint"), APP_NAME)
+            self.tray.notify(tr("Satsuma arka planda çalışmaya devam ediyor. Geri getirmek için simgeye tıklayın."), APP_NAME)
 
     def show_window(self) -> None:
         self.hidden = False
@@ -1766,14 +2154,37 @@ class App(ctk.CTk):
         else:
             self.quit_app()
 
+    def restart_app(self) -> None:
+        """Satsuma'yı kapatıp yeniden açar (ör. dil değişince)."""
+        active = [t for t in self.tasks.values() if not t.is_group and (t.active or t.status == "queued")]
+        if active and not messagebox.askyesno(APP_NAME, tr("{n} indirme devam ediyor ya da sırada.\nÇıkarsanız yarım kalacaklar. Çıkılsın mı?",
+                                                           n=len(active)), parent=self):
+            return
+        srv = getattr(self, "_single_srv", None)
+        if srv is not None:  # yeni açılan örnek "zaten açık" sanmasın
+            try:
+                srv.close()
+            except OSError:
+                pass
+        script = os.path.abspath(sys.argv[0]) if sys.argv and sys.argv[0].endswith((".pyw", ".py")) else None
+        cmd = [sys.executable] + ([script] if script else ["-m", "satsuma"])
+        try:
+            flags = 0x00000008 | 0x00000200 if IS_WIN else 0  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+            subprocess.Popen(cmd, cwd=str(APP_ROOT), creationflags=flags, close_fds=True)
+        except Exception as exc:
+            messagebox.showerror(APP_NAME, str(exc), parent=self)
+            return
+        self.quit_app(force=True)
+
     def quit_app(self, force: bool = False) -> None:
         if self._closing:
             return
-        active = [t for t in self.tasks.values() if t.active or t.status == "queued"]
+        active = [t for t in self.tasks.values() if not t.is_group and (t.active or t.status == "queued")]
         if active and not force:
             if self.hidden:
                 self.show_window()
-            if not messagebox.askyesno(APP_NAME, _t("quit_confirm", n=len(active)), parent=self):
+            if not messagebox.askyesno(APP_NAME, tr("{n} indirme devam ediyor ya da sırada.\nÇıkarsanız yarım kalacaklar. Çıkılsın mı?",
+                                                   n=len(active)), parent=self):
                 return
         self._closing = True
         for t in self.tasks.values():
@@ -1814,7 +2225,7 @@ def main(argv: list[str] | None = None) -> None:
         return  # zaten açık: öne getirildi
     ctk.set_default_color_theme("dark-blue")
     app = App()
-    single.serve(lambda u: app.call_soon(lambda: app.external_open(u)))
+    app._single_srv = single.serve(lambda u: app.call_soon(lambda: app.external_open(u)))
     if urls:
         app.after(300, lambda: app.append_urls(urls))
     try:
